@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================
-#  macOS 构建脚本（GitHub Actions macos-13 runner）
+#  macOS 构建脚本（GitHub Actions macos-14 runner，交叉编译 x86_64）
 #  产物：build/AudioBridgeLeaf.app + dist/*.dmg，并发布到 Release
 #  依赖：Xcode CLT 自带 clang / clang++ / hdiutil / codesign / plutil / openssl
 # ============================================================
@@ -9,6 +9,8 @@ set -eu
 APP="build/AudioBridgeLeaf.app"
 VER="1.0.0"
 SRC="src/abnd-leaf.cpp"
+ARCH="x86_64"
+MINTARGET="12.0"
 # 内核源码预期指纹（确认压缩包解码无损坏）
 SRC_SHA="B1B79FE6036BB652C89036D4C665E724F0D4B403FC59F9E6C061AE61CEB44387"
 
@@ -35,7 +37,7 @@ cp ui/Info.plist "$APP/Contents/Info.plist"
 # --- 1. 音频内核：C++17，零第三方依赖（失败即中止）---
 echo "##[group]编译音频内核"
 clang++ -std=c++17 -O2 -Wno-unused-parameter \
-    -mmacosx-version-min=12.0 \
+    -arch "$ARCH" -mmacosx-version-min="$MINTARGET" \
     -o "$APP/Contents/MacOS/abnd-leaf" \
     "$SRC" \
     -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -lpthread
@@ -45,7 +47,7 @@ echo "##[endgroup]"
 # --- 2. Cocoa 外壳（失败则退化为脚本启动器，保证 dmg 仍可用）---
 echo "##[group]编译 Cocoa 外壳"
 if clang -fobjc-arc -O2 -Wno-unused-parameter \
-        -mmacosx-version-min=12.0 \
+        -arch "$ARCH" -mmacosx-version-min="$MINTARGET" \
         -o "$APP/Contents/MacOS/AudioBridgeLeaf" \
         ui/main.m -framework Cocoa 2> build/ui-err.log; then
     echo "外壳编译成功"
