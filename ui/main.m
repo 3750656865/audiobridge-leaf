@@ -44,6 +44,18 @@
 
 - (void)refreshStatusFromChunk:(NSString *)chunk {
     NSString *s = chunk;
+
+    // 链路状态优先级最高：任一端断开都要立刻反映到界面，而不是继续显示"正在播放"
+    if ([s rangeOfString:@"[link] DOWN"].location != NSNotFound) {
+        self.statusLabel.stringValue =
+            @"状态：已断开（另一端 Hub 已停止或不可达），已自动停止播放，等待重连";
+        return;
+    }
+    if ([s rangeOfString:@"[link] UP"].location != NSNotFound) {
+        self.statusLabel.stringValue = @"状态：已连接，正在播放（声音走系统默认输出设备）";
+        return;
+    }
+
     if ([s rangeOfString:@"输出就绪"].location != NSNotFound ||
         [s rangeOfString:@"正在播放"].location != NSNotFound) {
         self.statusLabel.stringValue = @"状态：已连接，正在播放（声音走系统默认输出设备）";
@@ -131,7 +143,7 @@
                                            encoding:NSUTF8StringEncoding];
     if (text == nil) {
         text = [[NSString alloc] initWithData:data
-                                     encoding:NSISOLatin1Encoding];
+                                     encoding:NSISOLatin1StringEncoding];
     }
     [self appendLog:text];
     [self refreshStatusFromChunk:text];
