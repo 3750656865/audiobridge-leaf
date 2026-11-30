@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================
-#  macOS 构建脚本（GitHub Actions macos-14 runner，交叉编译 x86_64）
+#  macOS 构建脚本（GitHub Actions macos-15-intel runner，交叉编译 x86_64）
 #  产物：build/AudioBridgeLeaf.app + dist/*.dmg，并发布到 Release
 #  依赖：Xcode CLT 自带 clang / clang++ / hdiutil / codesign / plutil / openssl
 # ============================================================
@@ -34,13 +34,18 @@ fi
 
 cp ui/Info.plist "$APP/Contents/Info.plist"
 
-# --- 1. 音频内核：C++17，零第三方依赖（失败即中止）---
+# --- 1. 音频内核：C++17，零第三方依赖（失败即中止，完整错误落 build/leaf-build.log）---
 echo "##[group]编译音频内核"
-clang++ -std=c++17 -O2 -Wno-unused-parameter \
-    -arch "$ARCH" -mmacosx-version-min="$MINTARGET" \
-    -o "$APP/Contents/MacOS/abnd-leaf" \
-    "$SRC" \
-    -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -lpthread
+if ! clang++ -std=c++17 -O2 -Wno-unused-parameter \
+        -arch "$ARCH" -mmacosx-version-min="$MINTARGET" \
+        -o "$APP/Contents/MacOS/abnd-leaf" \
+        "$SRC" \
+        -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -lpthread \
+        > build/leaf-build.log 2>&1; then
+    echo "::error::内核编译失败，错误如下（同时已写入 build/leaf-build.log）"
+    cat build/leaf-build.log
+    exit 1
+fi
 ls -l "$APP/Contents/MacOS/abnd-leaf"
 echo "##[endgroup]"
 
@@ -49,7 +54,7 @@ echo "##[group]编译 Cocoa 外壳"
 if clang -fobjc-arc -O2 -Wno-unused-parameter \
         -arch "$ARCH" -mmacosx-version-min="$MINTARGET" \
         -o "$APP/Contents/MacOS/AudioBridgeLeaf" \
-        ui/main.m -framework Cocoa 2> build/ui-err.log; then
+        ui/main.m -framework Cocoa > build/ui-err.log 2>&1; then
     echo "外壳编译成功"
 else
     echo "::warning::外壳编译失败，退化为脚本启动器"
@@ -73,7 +78,7 @@ file "$APP/Contents/MacOS/"*
 mkdir -p dist/stage
 cp -R "$APP" dist/stage/
 ln -s /Applications "dist/stage/Applications"
-[ -f "docs/使用说明.txt" ] && cp "docs/使用说明.txt" "dist/stage/使用说明.txt"
+if [ -f "docs/使用说明.txt" ]; then cp "docs/使用说明.txt" "dist/stage/使用说明.txt"; fi
 
 DMG="dist/AudioBridgeLeaf-$VER-macos-x86_64.dmg"
 hdiutil create -volname "AudioBridge Leaf" \
