@@ -1,0 +1,231 @@
+diff --git a/src/abnd-leaf.cpp b/src/abnd-leaf.cpp
+index 58dda93..8710499 100644
+--- a/src/abnd-leaf.cpp
++++ b/src/abnd-leaf.cpp
+@@ -64,7 +64,9 @@ static constexpr int kHmacSize = 8;
+ static constexpr uint16_t kTypePing = 0;
+ static constexpr uint16_t kTypePong = 1;
+ static constexpr uint16_t kTypeAudioS2C = 2;
+-static constexpr uint16_t kTypeCtl = 4; // 控制包：payload 文本 "BYE" 表示 Hub 主动断开
++static constexpr uint16_t kTypeCtl = 4;       // 控制包：payload 文本 "BYE" / "DELAY <ms>"
++static constexpr uint16_t kTypeCalib = 6;     // Hub → Leaf：延迟探测，seq 为探测序号，playAt 为 Hub 发出时钟 t1
++static constexpr uint16_t kTypeCalibResp = 7; // Leaf → Hub：原样回 seq，playAt 填 Leaf 本地收包时刻 t2
+ 
+ static constexpr uint8_t kCodecPcmS24Le = 0;
+ static constexpr uint8_t kFlagSilence = 0x01;
+@@ -78,18 +80,48 @@ static constexpr int kPayloadBytes = kSamplesPerPacket * 3;  // S24LE = 1152
+ // 抖动缓冲：稳态水位与上限（帧数）
+ // 水位 = 起播后 ring 里恒定积压的数据量，是端到端常驻延迟的最大单项。
+ // 旧版固定 120 ms，本版默认 60 ms，可用 --buffer <ms> 或环境变量 ABND_BUFFER_MS 覆盖。
++//
++// 两层叠加：
++//   gBaseBufferMs  基础水位 = --buffer / ABND_BUFFER_MS
++//   gExtraDelayMs  额外播放延迟 = Hub 界面滑块下发的 "DELAY <ms>"（或 --delay）
++// 出水（出声）时刻 ≈ 基础水位 + 额外延迟 + AudioQueue 硬件缓冲，
++// 所以手动调延迟真正生效的落点在这里，而不是只平移时间戳。
++static int gBaseBufferMs = 60;
++static int gExtraDelayMs = 0;
+ static int gTargetBufferedFrames = kSampleRate * 60 / 1000; // 60 ms
+ static int gMaxBufferedFrames = kSampleRate * 400 / 1000;   // 400 ms
+ 
+-/// 设置抖动缓冲水位（ms），并同步积压上限；返回实际生效的 ms。
+-static int setBufferMs(int ms)
++static inline int clampBufferMs(int ms)
+ {
+     if (ms < 20) ms = 20;   // 低于 20 ms：AudioQueue 的 30 ms 物理缓冲都填不满，必然欠载爆音
+-    if (ms > 400) ms = 400;
++    if (ms > 900) ms = 900; // 手动延迟最大 500ms 时仍留足上限
++    return ms;
++}
++
++/// 按「基础水位 + 额外延迟」重算目标水位与积压上限，返回实际生效的总 ms。
++static int recomputeBuffer()
++{
++    int ms = clampBufferMs(gBaseBufferMs + gExtraDelayMs);
+     gTargetBufferedFrames = kSampleRate * ms / 1000;
+     gMaxBufferedFrames = gTargetBufferedFrames * 4;
+     return ms;
+ }
++
++/// 设置基础水位（--buffer / ABND_BUFFER_MS），返回实际生效的总水位 ms。
++static int setBufferMs(int ms)
++{
++    gBaseBufferMs = ms;
++    return recomputeBuffer();
++}
++
++/// 设置额外播放延迟（Hub 下发或 --delay），返回实际生效的总水位 ms。
++static int setExtraDelayMs(int ms)
++{
++    if (ms < 0) ms = 0;
++    if (ms > 500) ms = 500;
++    gExtraDelayMs = ms;
++    return recomputeBuffer();
++}
+ // 迟到容忍：本地应播时刻已过这么久就丢弃
+ static constexpr int64_t kLateToleranceNs = 25'000'000; // 25 ms
+ 
+@@ -203,7 +235,7 @@ class Leaf
+ public:
+     Leaf(std::string hubIp, uint16_t port)
+         : _hubIp(std::move(hubIp)), _hubPort(port),
+-          _ring(kSampleRate * kChannels) // 1 秒容量，足够吸收突发
++          _ring(kSampleRate * kChannels * 2) // 2 秒容量：手动延迟最大 500ms + 基础水位仍留足余量
+     {
+     }
+ 
+@@ -224,6 +256,8 @@ private:
+ 
+     // 时钟
+     void onPong(uint64_t hubNowNs, uint64_t pingSendLocalNs);
++    void onCalib(uint32_t seq);                                   // 回 CALIB_RESP
++    void onDelayCommand(const uint8_t* text, uint16_t len);        // 解析 "DELAY <ms>"
+     int64_t hubToLocal(uint64_t hubNs) const { return (int64_t)hubNs - _offsetNs.load(); }
+ 
+     // 音频
+@@ -362,6 +396,49 @@ void Leaf::onPong(uint64_t hubNowNs, uint64_t pingSendLocalNs)
+     }
+ }
+ 
++// ── 延迟校准回包 / 延迟指令 ────────────────────────────────────────
++
++/// Hub 发来 CALIB：立刻原样回 CALIB_RESP。
++/// Hub 只用自己一侧的 t1（发出）和 t4（收到）算 RTT，所以本端不需要算任何东西，
++/// 只需保证「收到就回」，越早回越能代表真实链路延迟。playAt 里塞本地收包时刻 t2，纯作诊断。
++void Leaf::onCalib(uint32_t seq)
++{
++    uint8_t pkt[kHeaderSize + kHmacSize];
++    memset(pkt, 0, sizeof(pkt));
++
++    wr32(pkt, kMagic);
++    wr16(pkt + 4, kVersion);
++    wr16(pkt + 6, kTypeCalibResp);
++    wr32(pkt + 8, seq);            // seq 原样回显，Hub 用它在 pending 表里配对
++    wr64(pkt + 12, nowNs());       // t2：本端收包时刻
++    wr32(pkt + 20, 0);             // ssrc
++    wr16(pkt + 24, 0);             // payloadLen
++    pkt[26] = kCodecPcmS24Le;      // codec
++    pkt[27] = 0;                   // flags
++
++    ::sendto(_sock, pkt, kHeaderSize + kHmacSize, 0, (sockaddr*)&_hubAddr, sizeof(_hubAddr));
++}
++
++/// Hub 下发 "DELAY <ms>"：设置额外播放延迟（叠加在基础水位上）。
++/// 主机上限 500ms，这里再 clamp 一次，防止脏报文把水位推到不可用区间。
++void Leaf::onDelayCommand(const uint8_t* text, uint16_t len)
++{
++    char tmp[16] = {0};
++    int copyLen = len < (int)sizeof(tmp) - 1 ? (int)len : (int)sizeof(tmp) - 1;
++    memcpy(tmp, text, (size_t)copyLen);
++
++    int ms = atoi(tmp);
++    int total = setExtraDelayMs(ms);
++
++    // 重新蓄水：水位没到新目标前只送静音，开口时刻自然往后推到「基础 + 额外延迟」。
++    // 调小时不用管——onAudio 的水位保护会按新目标把多余积压裁掉，延迟立刻缩短。
++    _primed.store(false);
++
++    printf("[delay] Hub 下发播放延迟 %d ms → 额外延迟 %d ms，总水位 %d ms\n",
++           ms, gExtraDelayMs, total);
++    fflush(stdout);
++}
++
+ // ── 链路状态（自动断联 / 自动重连） ─────────────────────────────────
+ 
+ void Leaf::markLinkDown(const char* why)
+@@ -572,11 +649,20 @@ void Leaf::receiveLoop()
+             markLinkUp("收到音频流");
+             onAudio(payload, payloadLen, playAt, flags);
+         }
++        else if (type == kTypeCalib)
++        {
++            // Hub 的延迟探测：收到立刻回，Hub 用 t1/t4 算 RTT，本端不参与计算
++            onCalib(seq);
++            markLinkUp("收到校准探测");
++        }
+         else if (type == kTypeCtl)
+         {
+             // Hub 说 BYE：对面已经主动停止分发，本端立即断联（不退出，继续 PING 等重连）
+             if (payloadLen >= 3 && memcmp(payload, "BYE", 3) == 0)
+                 markLinkDown("Hub 主动断开");
++            // Hub 说 DELAY <ms>：改额外播放延迟（真正推迟出声的落点是水位）
++            else if (payloadLen > 6 && memcmp(payload, "DELAY ", 6) == 0)
++                onDelayCommand(payload + 6, (uint16_t)(payloadLen - 6));
+         }
+ 
+         // 每 2 秒打印一次状态
+@@ -946,11 +1032,15 @@ static std::string discoverHub(uint16_t port)
+ 
+ // ───────────────────────────── 入口 ─────────────────────────────
+ 
+-/// 从命令行剥离 --buffer / --buffer=<ms>（就地压缩 argv，不影响后续参数判定），
+-/// 未给则读环境变量 ABND_BUFFER_MS。生效值打印到 stdout，便于在 UI 日志里核对。
++/// 从命令行剥离 --buffer / --delay（就地压缩 argv，不影响后续参数判定），
++/// 未给则读环境变量 ABND_BUFFER_MS / ABND_DELAY_MS。生效值打印到 stdout，便于在 UI 日志里核对。
++///
++/// --buffer 是基础水位（抗抖动用），--delay 是额外播放延迟（对齐两端出声时刻用），
++/// 两者叠加成最终目标水位。Hub 界面上的滑块会通过 "DELAY <ms>" 覆盖这里的 --delay。
+ static void consumeBufferOption(int& argc, char** argv)
+ {
+     int ms = 0;
++    int delayMs = -1;
+     int w = 1;
+     for (int i = 1; i < argc; ++i)
+     {
+@@ -967,6 +1057,19 @@ static void consumeBufferOption(int& argc, char** argv)
+             if (v > 0) ms = v;
+             continue;
+         }
++        if (strcmp(argv[i], "--delay") == 0 && i + 1 < argc)
++        {
++            const int v = atoi(argv[i + 1]);
++            if (v >= 0) delayMs = v;
++            ++i;
++            continue;
++        }
++        if (strncmp(argv[i], "--delay=", 8) == 0)
++        {
++            const int v = atoi(argv[i] + 8);
++            if (v >= 0) delayMs = v;
++            continue;
++        }
+         argv[w++] = argv[i];
+     }
+     argc = w;
+@@ -980,10 +1083,21 @@ static void consumeBufferOption(int& argc, char** argv)
+             if (v > 0) ms = v;
+         }
+     }
+-    if (ms > 0) ms = setBufferMs(ms);
++    if (delayMs < 0)
++    {
++        const char* env = getenv("ABND_DELAY_MS");
++        if (env != nullptr && env[0] != '\0')
++        {
++            const int v = atoi(env);
++            if (v >= 0) delayMs = v;
++        }
++    }
++
++    if (ms > 0) setBufferMs(ms);
++    if (delayMs >= 0) setExtraDelayMs(delayMs);
+ 
+-    printf("[buffer] 抖动缓冲 %d ms（起播后常驻积压，端到端延迟主要来源）\n",
+-           gTargetBufferedFrames * 1000 / kSampleRate);
++    printf("[buffer] 目标水位 %d ms（基础 %d + 额外播放延迟 %d），起播后常驻积压，端到端延迟主要来源\n",
++           gTargetBufferedFrames * 1000 / kSampleRate, gBaseBufferMs, gExtraDelayMs);
+ }
+ 
+ int main(int argc, char** argv)
+@@ -1014,8 +1128,9 @@ int main(int argc, char** argv)
+                 "      %s --forget           清除记住的 Hub 地址\n"
+                 "      %s <HubIP> [端口]     手动指定，端口默认 47811\n"
+                 "      %s --list             列出输出设备\n"
+-                "      %s --auto --buffer 40 指定抖动缓冲 ms（默认 60；越小延迟越低、越易欠载）\n",
+-                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
++                "      %s --auto --buffer 40 指定基础抖动缓冲 ms（默认 60；越小延迟越低、越易欠载）\n"
++                "      %s --auto --delay 120 指定额外播放延迟 ms（默认 0；用于对齐两端出声时刻）\n",
++                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+         return 1;
+     }
+ 
