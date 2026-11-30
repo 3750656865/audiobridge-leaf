@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================
-#  macOS 构建脚本（GitHub Actions macos-14 runner，交叉编译 x86_64）
+#  macOS 构建脚本（GitHub Actions macos-15-intel runner，交叉编译 x86_64）
 #  产物：build/AudioBridgeLeaf.app + dist/*.dmg，并发布到 Release
 #  依赖：Xcode CLT 自带 clang / clang++ / hdiutil / codesign / plutil / openssl / patch
 # ============================================================
@@ -18,10 +18,27 @@ rm -rf build dist
 mkdir -p build src "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 # --- 0. 内核源码：优先用 src/ 明文，没有就从 ci/ 压缩包还原 ---
+# 注意：ci/abnd-leaf.cpp.gz.b64 是单行长文本，LibreSSL 的 base64 需 -A（忽略换行），
+#      失败则退到 python3 解码，兼容性兜底跑三次。
 if [ ! -f "$SRC" ]; then
     echo "##[group]还原内核源码"
-    openssl base64 -d -in ci/abnd-leaf.cpp.gz.b64 -out build/abnd-leaf.cpp.gz
-    gunzip -c build/abnd-leaf.cpp.gz > "$SRC"
+    B64="ci/abnd-leaf.cpp.gz.b64"
+    OUT="build/abnd-leaf.cpp.gz"
+    echo "b64 字节数：$(wc -c < "$B64")"
+    B64="$B64" OUT="$OUT" sh -c '
+        if openssl base64 -d -A -in "$B64" -out "$OUT" 2>>build/restore.log && [ -s "$OUT" ]; then
+            echo "解码方式：openssl -A"; exit 0
+        fi
+        if openssl base64 -d -in "$B64" -out "$OUT" 2>>build/restore.log && [ -s "$OUT" ]; then
+            echo "解码方式：openssl"; exit 0
+        fi
+        if python3 -c "import base64,pathlib,sys; p=pathlib.Path(sys.argv[1]); pathlib.Path(sys.argv[2]).write_bytes(base64.b64decode(\"\".join(p.read_text().split())))" "$B64" "$OUT" 2>>build/restore.log && [ -s "$OUT" ]; then
+            echo "解码方式：python3"; exit 0
+        fi
+        echo "三种解码全部失败"; exit 1
+    ' || { echo "::error::base64 解码失败"; cat build/restore.log || true; exit 1; }
+    echo "gzip 字节数：$(wc -c < "$OUT")"
+    gunzip -c "$OUT" > "$SRC"
     echo "##[endgroup]"
 fi
 
@@ -29,11 +46,16 @@ fi
 CUR_SHA=$(shasum -a 256 "$SRC" | awk '{print toupper($1)}')
 if [ "$CUR_SHA" != "$SRC_SHA" ] && [ -f "ci/leaf-$VER.patch" ]; then
     echo "##[group]应用补丁 ci/leaf-$VER.patch"
-    patch -p1 --batch --forward -i "ci/leaf-$VER.patch" || {
+    echo "打补丁前 SHA256：$CUR_SHA"
+    if ! patch -p1 --batch --forward -i "ci/leaf-$VER.patch" > build/patch.log 2>&1; then
         echo "::error::补丁应用失败（源码上下文不匹配）"
+        cat build/patch.log || true
         exit 1
-    }
+    fi
+    cat build/patch.log || true
     echo "##[endgroup]"
+else
+    echo "无需打补丁（源码已是新版或补丁不存在）"
 fi
 
 echo "源码行数：$(wc -l < "$SRC")"
@@ -48,11 +70,16 @@ cp ui/Info.plist "$APP/Contents/Info.plist"
 
 # --- 1. 音频内核：C++17，零第三方依赖（失败即中止）---
 echo "##[group]编译音频内核"
-clang++ -std=c++17 -O2 -Wno-unused-parameter \
-    -arch "$ARCH" -mmacosx-version-min="$MINTARGET" \
-    -o "$APP/Contents/MacOS/abnd-leaf" \
-    "$SRC" \
-    -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -lpthread
+if ! clang++ -std=c++17 -O2 -Wno-unused-parameter \
+        -arch "$ARCH" -mmacosx-version-min="$MINTARGET" \
+        -o "$APP/Contents/MacOS/abnd-leaf" \
+        "$SRC" \
+        -framework AudioToolbox -framework CoreAudio -framework CoreFoundation -lpthread \
+        > build/leaf-build.log 2>&1; then
+    echo "::error::内核编译失败"
+    cat build/leaf-build.log
+    exit 1
+fi
 ls -l "$APP/Contents/MacOS/abnd-leaf"
 echo "##[endgroup]"
 
@@ -85,7 +112,7 @@ file "$APP/Contents/MacOS/"*
 mkdir -p dist/stage
 cp -R "$APP" dist/stage/
 ln -s /Applications "dist/stage/Applications"
-[ -f "docs/使用说明.txt" ] && cp "docs/使用说明.txt" "dist/stage/使用说明.txt"
+if [ -f "docs/使用说明.txt" ]; then cp "docs/使用说明.txt" "dist/stage/使用说明.txt"; fi
 
 DMG="dist/AudioBridgeLeaf-$VER-macos-x86_64.dmg"
 hdiutil create -volname "AudioBridge Leaf" \
