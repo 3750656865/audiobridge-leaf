@@ -18,10 +18,27 @@ rm -rf build dist
 mkdir -p build src "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 # --- 0. 内核源码：优先用 src/ 明文，没有就从 ci/ 压缩包还原 ---
+# 注意：ci/abnd-leaf.cpp.gz.b64 是单行长文本，LibreSSL 的 base64 需 -A（忽略换行），
+#      失败则退到 python3 解码，兼容性兜底跑两次。
 if [ ! -f "$SRC" ]; then
     echo "##[group]还原内核源码"
-    openssl base64 -d -in ci/abnd-leaf.cpp.gz.b64 -out build/abnd-leaf.cpp.gz
-    gunzip -c build/abnd-leaf.cpp.gz > "$SRC"
+    B64="ci/abnd-leaf.cpp.gz.b64"
+    OUT="build/abnd-leaf.cpp.gz"
+    echo "b64 字节数：$(wc -c < "$B64")"
+    B64="$B64" OUT="$OUT" sh -c '
+        if openssl base64 -d -A -in "$B64" -out "$OUT" 2>>build/restore.log && [ -s "$OUT" ]; then
+            echo "解码方式：openssl -A"; exit 0
+        fi
+        if openssl base64 -d -in "$B64" -out "$OUT" 2>>build/restore.log && [ -s "$OUT" ]; then
+            echo "解码方式：openssl"; exit 0
+        fi
+        if python3 -c "import base64,pathlib,sys; p=pathlib.Path(sys.argv[1]); pathlib.Path(sys.argv[2]).write_bytes(base64.b64decode(\"\".join(p.read_text().split())))" "$B64" "$OUT" 2>>build/restore.log && [ -s "$OUT" ]; then
+            echo "解码方式：python3"; exit 0
+        fi
+        echo "三种解码全部失败"; exit 1
+    ' || { echo "::error::base64 解码失败"; cat build/restore.log || true; exit 1; }
+    echo "gzip 字节数：$(wc -c < "$OUT")"
+    gunzip -c "$OUT" > "$SRC"
     echo "##[endgroup]"
 fi
 

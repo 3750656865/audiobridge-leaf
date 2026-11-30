@@ -19,16 +19,21 @@ BODY=$(mktemp -t abnd-diag)
     echo "- run: ${GITHUB_RUN_ID:-unknown}"
     echo "- time: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo
-    echo "#### 内核编译日志 build/leaf-build.log"
+    echo "#### 工作区概况"
     echo '```'
-    if [ -f build/leaf-build.log ]; then head -c 20000 build/leaf-build.log; else echo '(无此文件)'; fi
-    echo
+    ls -la 2>/dev/null || true
+    echo '--- build/ ---'
+    ls -la build 2>/dev/null || echo '(无 build 目录)'
+    echo '--- ci/ ---'
+    ls -la ci 2>/dev/null || echo '(无 ci 目录)'
     echo '```'
-    echo "#### 外壳编译日志 build/ui-err.log"
-    echo '```'
-    if [ -f build/ui-err.log ]; then head -c 20000 build/ui-err.log; else echo '(无此文件)'; fi
-    echo
-    echo '```'
+    for f in build/restore.log build/leaf-build.log build/ui-err.log; do
+        echo "#### $f"
+        echo '```'
+        if [ -f "$f" ]; then head -c 20000 "$f"; else echo '(无此文件)'; fi
+        echo
+        echo '```'
+    done
 } > "$BODY"
 
 SHORT=$(printf '%s' "${GITHUB_SHA:-unknown}" | cut -c1-7)
