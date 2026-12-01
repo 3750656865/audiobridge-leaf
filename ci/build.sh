@@ -9,12 +9,12 @@
 set -e
 
 APP="build/AudioBridgeLeaf.app"
-VER="1.4.1"
+VER="1.4.2"
 SRC="src/abnd-leaf.cpp"
 ARCH="x86_64"
 MINTARGET="12.0"
-# 内核源码最终预期指纹（1.3.0 → 1.4.0 全部补丁应用后）
-SRC_SHA="8887E68BCA7660EEE1BF400E3210298F20B0837EDC8707AEF583C1D2086B80CC"
+# 内核源码最终预期指纹（1.3.0 → 1.4.2 全部补丁应用后）
+SRC_SHA="3DD03AA756472B28307DFBE8DAE479362BC5AC0FC72E096424B1AA79C55021A5"
 # 外壳源码预期指纹（ui/main.m 补丁应用后）
 UI_SHA="98040BCFD365DE69ACEF74C7AD392F388B14EC53FE59F042ACA3E51B468012DE"
 
@@ -180,7 +180,7 @@ ls -la dist
 # --- 5. 发布 Release ---
 if [ -n "${GH_TOKEN:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
     echo "=== 发布 Release ==="
-    NOTES="v1.4.1 变更：① 使用说明重写，与 1.4.0 的新行为对齐——Windows 端先在『选择设备』里勾选本机再『确认并开始分发』，Mac 端打开即等待连接，无需填写 IP；② 延迟语义明确为『主机音频延迟』：该值用于推迟主机音频的播放时刻，Mac 端只按水位吸收，不叠加到播放缓冲；③『自动校准』改为开关，打开后每 3 秒实时采样并微调补偿，关闭后归零，重复下发同值不会打断播放。双击 dmg，把 AudioBridge Leaf 拖进 Applications。首次打开请按住 Control 点图标→『打开』（未签名应用，属正常拦截）。详细步骤见 dmg 内的『使用说明.txt』。"
+    NOTES="v1.4.2 修复四项：① 长时间播放延迟持续变大——播放回调每 10ms 把缓冲水位闭环钉回目标值，吃掉 48k 晶振 ppm 漂移，不再累积；② 自动校准开关看着没作用——主机侧补偿改成抖动 +3ms 安全余量、最低 3ms、死区 5ms→3ms，首轮即生效，UI 显示『主机音频延迟 Xms + 实时补偿 Yms（抖动 Zms）』；③ Windows 连上后 Mac 不出声、必须断连重连——AudioQueueStop 后 buffer 被归还导致队列空，新增 refillQueue() 在重连时重新入队并 Start；④ Mac 端设备名显示不全——上报主机名替代写死的 mac-leaf，Win 端设备列表加省略号与悬浮提示。双击 dmg，把 AudioBridge Leaf 拖进 Applications。首次打开请按住 Control 点图标→『打开』（未签名应用，属正常拦截）。详细步骤见 dmg 内的『使用说明.txt』。"
     gh release delete "v$VER" --repo "$GITHUB_REPOSITORY" -y 2>/dev/null || true
     gh release create "v$VER" "$DMG" "dist/sha256.txt" \
         --repo "$GITHUB_REPOSITORY" \
