@@ -9,7 +9,7 @@
 set -e
 
 APP="build/AudioBridgeLeaf.app"
-VER="1.4.0"
+VER="1.4.1"
 SRC="src/abnd-leaf.cpp"
 ARCH="x86_64"
 MINTARGET="12.0"
@@ -165,7 +165,7 @@ ls -la dist
 # --- 5. 发布 Release ---
 if [ -n "${GH_TOKEN:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
     echo "=== 发布 Release ==="
-    NOTES="v1.4.0 变更：① Mac 端打开即等待连接（--auto 不再因首轮找不到主机退出，持续广播发现；主机后开/重启也能自动连上，断联后每 10 秒重新发现）；② 延迟语义改为「主机音频延迟」：Hub 下发的延迟直接推迟主机音频的播放时刻，Mac 端只按水位吸收，不再叠加到播放缓冲上；③ 自动校准改为开关：打开后 Hub 每 3 秒实时采样补偿，关闭后归零，重复下发同值不会打断播放。双击 dmg，把 AudioBridge Leaf 拖进 Applications。首次打开请按住 Control 点图标→『打开』（未签名应用，属正常拦截）。先启动 Windows 端 AudioBridgeHub 并点『开始分发』。详细步骤见 dmg 内的『使用说明.txt』。"
+    NOTES="v1.4.1 变更：① 使用说明重写，与 1.4.0 的新行为对齐——Windows 端先在『选择设备』里勾选本机再『确认并开始分发』，Mac 端打开即等待连接，无需填写 IP；② 延迟语义明确为『主机音频延迟』：该值用于推迟主机音频的播放时刻，Mac 端只按水位吸收，不叠加到播放缓冲；③『自动校准』改为开关，打开后每 3 秒实时采样并微调补偿，关闭后归零，重复下发同值不会打断播放。双击 dmg，把 AudioBridge Leaf 拖进 Applications。首次打开请按住 Control 点图标→『打开』（未签名应用，属正常拦截）。详细步骤见 dmg 内的『使用说明.txt』。"
     gh release delete "v$VER" --repo "$GITHUB_REPOSITORY" -y 2>/dev/null || true
     gh release create "v$VER" "$DMG" "dist/sha256.txt" \
         --repo "$GITHUB_REPOSITORY" \
