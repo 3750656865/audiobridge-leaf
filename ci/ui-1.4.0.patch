@@ -1,0 +1,36 @@
+diff --git a/ui/main.m b/ui/main.m
+index 763cdce..b1b442d 100644
+--- a/ui/main.m
++++ b/ui/main.m
+@@ -45,10 +45,20 @@
+ - (void)refreshStatusFromChunk:(NSString *)chunk {
+     NSString *s = chunk;
+ 
+-    // 链路状态优先级最高：任一端断开都要立刻反映到界面，而不是继续显示"正在播放"
++    // 「打开即待命」：内核不会因为找不到主机而退出，而是持续等待；
++    // 这几种状态必须优先命中，不能被下面的兜底文案覆盖。
++    if ([s rangeOfString:@"[link] WAIT"].location != NSNotFound) {
++        self.statusLabel.stringValue =
++            @"状态：等待主机连接…（Windows 端 AudioBridgeHub 打开并勾选本机后自动连上）";
++        return;
++    }
++    if ([s rangeOfString:@"[link] FOUND"].location != NSNotFound) {
++        self.statusLabel.stringValue = @"状态：已发现主机，正在建立音频流…";
++        return;
++    }
+     if ([s rangeOfString:@"[link] DOWN"].location != NSNotFound) {
+         self.statusLabel.stringValue =
+-            @"状态：已断开（另一端 Hub 已停止或不可达），已自动停止播放，等待重连";
++            @"状态：主机已断开，已停止播放，正在等待重新连接…";
+         return;
+     }
+     if ([s rangeOfString:@"[link] UP"].location != NSNotFound) {
+@@ -131,7 +141,7 @@
+ 
+     self.startBtn.enabled = NO;
+     self.stopBtn.enabled = YES;
+-    self.statusLabel.stringValue = @"状态：正在自动发现 Hub…";
++    self.statusLabel.stringValue = @"状态：等待主机连接…";
+ }
+ 
+ - (void)gotData:(NSNotification *)note {

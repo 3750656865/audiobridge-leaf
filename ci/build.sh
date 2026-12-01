@@ -7,12 +7,14 @@
 set -eu
 
 APP="build/AudioBridgeLeaf.app"
-VER="1.3.0"
+VER="1.4.0"
 SRC="src/abnd-leaf.cpp"
 ARCH="x86_64"
 MINTARGET="12.0"
 # 内核源码预期指纹（确认压缩包解码 + 补丁应用后无损坏）
-SRC_SHA="6A490CC57621552FB7CC705E45BDA760A87BADA2B6B10A4589DD3AC7B26816F9"
+SRC_SHA="8887E68BCA7660EEE1BF400E3210298F20B0837EDC8707AEF583C1D2086B80CC"
+# 外壳源码预期指纹（ui/main.m 补丁应用后）
+UI_SHA="98040BCFD365DE69ACEF74C7AD392F388B14EC53FE59F042ACA3E51B468012DE"
 
 rm -rf build dist
 mkdir -p build src "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -63,6 +65,29 @@ ACTUAL_SHA=$(shasum -a 256 "$SRC" | awk '{print toupper($1)}')
 echo "源码 SHA256：$ACTUAL_SHA"
 if [ "$ACTUAL_SHA" != "$SRC_SHA" ]; then
     echo "::error::源码指纹不符（期望 $SRC_SHA，实际 $ACTUAL_SHA）"
+    exit 1
+fi
+
+# --- 0c. 外壳源码补丁：ui/main.m 指纹不符则按 ci/ui-$VER.patch 升级 ---
+CUR_UI=$(shasum -a 256 ui/main.m | awk '{print toupper($1)}')
+if [ "$CUR_UI" != "$UI_SHA" ] && [ -f "ci/ui-$VER.patch" ]; then
+    echo "##[group]应用补丁 ci/ui-$VER.patch"
+    echo "打补丁前 ui/main.m SHA256：$CUR_UI"
+    if ! patch -p1 --batch --forward -i "ci/ui-$VER.patch" > build/ui-patch.log 2>&1; then
+        echo "::error::外壳补丁应用失败（源码上下文不匹配）"
+        cat build/ui-patch.log || true
+        exit 1
+    fi
+    cat build/ui-patch.log || true
+    echo "##[endgroup]"
+else
+    echo "无需打外壳补丁（已是新版或补丁不存在）"
+fi
+
+UI_NOW=$(shasum -a 256 ui/main.m | awk '{print toupper($1)}')
+echo "外壳源码 SHA256：$UI_NOW"
+if [ "$UI_NOW" != "$UI_SHA" ]; then
+    echo "::error::外壳源码指纹不符（期望 $UI_SHA，实际 $UI_NOW）"
     exit 1
 fi
 
@@ -123,7 +148,7 @@ ls -la dist
 # --- 5. 发布 Release ---
 if [ -n "${GH_TOKEN:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
     echo "##[group]发布 Release"
-    NOTES="v1.3.0 新增：① 自动延迟校准（Hub 发 CALIB 探测包，Leaf 回 CALIB_RESP，按最小 RTT 算单程延迟与抖动，自动给播放时间轴留余量）；② 手动播放延迟（Hub 界面滑块 0~500ms，通过 DELAY 控制包下发，Leaf 直接改播放水位，实时生效）。双击 dmg，把 AudioBridge Leaf 拖进 Applications。首次打开请按住 Control 点图标→『打开』（未签名应用，属正常拦截）。先启动 Windows 端 AudioBridgeHub 并点『开始分发』。详细步骤见 dmg 内的『使用说明.txt』。"
+    NOTES="v1.4.0 变更：① Mac 端打开即等待连接（--auto 不再因首轮找不到主机退出，持续广播发现；主机后开/重启也能自动连上，断联后每 10 秒重新发现）；② 延迟语义改为「主机音频延迟」：Hub 下发的延迟直接推迟主机音频的播放时刻，Mac 端只按水位吸收，不再叠加到播放缓冲上；③ 自动校准改为开关：打开后 Hub 每 3 秒实时采样补偿，关闭后归零，重复下发同值不会打断播放。双击 dmg，把 AudioBridge Leaf 拖进 Applications。首次打开请按住 Control 点图标→『打开』（未签名应用，属正常拦截）。先启动 Windows 端 AudioBridgeHub 并点『开始分发』。详细步骤见 dmg 内的『使用说明.txt』。"
     gh release delete "v$VER" --repo "$GITHUB_REPOSITORY" -y 2>/dev/null || true
     gh release create "v$VER" "$DMG" "dist/sha256.txt" \
         --repo "$GITHUB_REPOSITORY" \
