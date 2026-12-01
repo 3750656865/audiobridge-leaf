@@ -27,6 +27,11 @@ BODY=$(mktemp -t abnd-diag)
     echo '--- ci/ ---'
     ls -la ci 2>/dev/null || echo '(无 ci 目录)'
     echo '```'
+    echo "#### build/abnd-full.log（完整跟踪，末尾 12000 字节）"
+    echo '```'
+    if [ -f build/abnd-full.log ]; then tail -c 12000 build/abnd-full.log; else echo '(无此文件)'; fi
+    echo
+    echo '```'
     for f in build/restore.log build/patch-*.log build/leaf-build.log build/ui-err.log; do
         echo "#### $f"
         echo '```'
@@ -34,7 +39,7 @@ BODY=$(mktemp -t abnd-diag)
         echo
         echo '```'
     done
-    echo "#### src/abnd-leaf.cpp 首尾摘要"
+    echo "#### src/abnd-leaf.cpp 摘要"
     echo '```'
     if [ -f src/abnd-leaf.cpp ]; then
         wc -c src/abnd-leaf.cpp
