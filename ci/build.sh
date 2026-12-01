@@ -3,8 +3,10 @@
 #  macOS 构建脚本（GitHub Actions macos-15-intel runner）
 #  产物：build/AudioBridgeLeaf.app + dist/*.dmg，并发布到 Release
 #  依赖：Xcode CLT 自带 clang / clang++ / hdiutil / codesign / plutil / openssl / patch
+#  注意：所有紧跟中文标点的变量一律用 ${VAR} 包裹，否则 UTF-8 locale 下
+#        bash 会把中文字节当变量名字符（$VAR，→ 变量名 VAR，）直接报错。
 # ============================================================
-set -eu
+set -e
 
 APP="build/AudioBridgeLeaf.app"
 VER="1.4.0"
@@ -70,40 +72,40 @@ sha_of() {
 # 压缩包里是早期基线源码，每个版本的改动各自一个补丁，必须按顺序全部打上。
 echo "=== 补丁链开始 ==="
 for PF in ci/leaf-*.patch; do
-    if [ ! -f "$PF" ]; then echo "跳过不存在的 $PF"; continue; fi
+    if [ ! -f "$PF" ]; then echo "跳过不存在的 ${PF}"; continue; fi
     CUR=$(sha_of "$SRC")
-    echo "当前补丁 $PF，源码 SHA=$CUR"
+    echo "当前补丁 ${PF} 源码 SHA=${CUR}"
     if [ "$CUR" = "$SRC_SHA" ]; then echo "源码已是目标版本，停止打补丁"; break; fi
     LOG="build/patch-$(basename "$PF" .patch).log"
-    echo "应用补丁 $PF -> $LOG"
-    patch -p1 --batch --forward -i "$PF" > "$LOG" 2>&1 || echo "patch 退出码 $?（继续，最终靠指纹判定）"
+    echo "应用补丁 ${PF} 输出到 ${LOG}"
+    patch -p1 --batch --forward -i "$PF" > "$LOG" 2>&1 || echo "patch 非零退出，继续靠指纹判定"
     cat "$LOG" || true
 done
-echo "=== 补丁链结束，归一化行尾 ==="
-if tr -d '\r' < "$SRC" > build/src.lf; then [ -s build/src.lf ] && cp build/src.lf "$SRC"; fi
+echo "=== 补丁链结束 归一化行尾 ==="
+if tr -d '\r' < "$SRC" > build/src.lf; then if [ -s build/src.lf ]; then cp build/src.lf "$SRC"; fi; fi
 
 echo "源码行数：$(wc -l < "$SRC")"
 ACTUAL_SHA=$(sha_of "$SRC")
-echo "源码 SHA256：$ACTUAL_SHA"
+echo "源码 SHA256=${ACTUAL_SHA}"
 if [ "$ACTUAL_SHA" != "$SRC_SHA" ]; then
-    echo "::error::源码指纹不符（期望 $SRC_SHA，实际 $ACTUAL_SHA）"
+    echo "::error::源码指纹不符 expected=${SRC_SHA} actual=${ACTUAL_SHA}"
     exit 1
 fi
 
 # --- 0c. 外壳源码补丁：ui/main.m 指纹不符则按 ci/ui-$VER.patch 升级 ---
 echo "=== 外壳补丁 ==="
 CUR_UI=$(sha_of ui/main.m)
-echo "ui/main.m SHA256：$CUR_UI"
+echo "ui/main.m SHA256=${CUR_UI}"
 if [ "$CUR_UI" != "$UI_SHA" ] && [ -f "ci/ui-$VER.patch" ]; then
-    echo "应用补丁 ci/ui-$VER.patch"
-    patch -p1 --batch --forward -i "ci/ui-$VER.patch" > build/patch-ui.log 2>&1 || echo "ui patch 退出码 $?（继续）"
+    echo "应用补丁 ci/ui-${VER}.patch"
+    patch -p1 --batch --forward -i "ci/ui-$VER.patch" > build/patch-ui.log 2>&1 || echo "ui patch 非零退出，继续"
     cat build/patch-ui.log || true
 fi
 
 UI_NOW=$(sha_of ui/main.m)
-echo "打补丁后 ui/main.m SHA256：$UI_NOW"
+echo "打补丁后 ui/main.m SHA256=${UI_NOW}"
 if [ "$UI_NOW" != "$UI_SHA" ]; then
-    echo "::error::外壳源码指纹不符（期望 $UI_SHA，实际 $UI_NOW）"
+    echo "::error::外壳源码指纹不符 expected=${UI_SHA} actual=${UI_NOW}"
     exit 1
 fi
 
