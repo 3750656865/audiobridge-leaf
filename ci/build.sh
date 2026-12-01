@@ -92,14 +92,29 @@ if [ "$ACTUAL_SHA" != "$SRC_SHA" ]; then
     exit 1
 fi
 
-# --- 0c. 外壳源码补丁：ui/main.m 指纹不符则按 ci/ui-$VER.patch 升级 ---
+# --- 0c. 外壳源码补丁：ui/main.m 指纹不符则按 ui-*.patch 升级 ---
+# 注意：UI 补丁名跟随「引入该 UI 改动的版本」，与打包版本 VER 解耦。
+#       优先 ui-$VER.patch，没有就退到 ci/ui-1.4.0.patch（当前最新 UI 补丁）。
+#       以后改了 ui/main.m，记得新增 ci/ui-<版本>.patch 并更新上面的 UI_SHA。
 echo "=== 外壳补丁 ==="
 CUR_UI=$(sha_of ui/main.m)
 echo "ui/main.m SHA256=${CUR_UI}"
-if [ "$CUR_UI" != "$UI_SHA" ] && [ -f "ci/ui-$VER.patch" ]; then
-    echo "应用补丁 ci/ui-${VER}.patch"
-    patch -p1 --batch --forward -i "ci/ui-$VER.patch" > build/patch-ui.log 2>&1 || echo "ui patch 非零退出，继续"
+UI_PATCH=""
+if [ "$CUR_UI" != "$UI_SHA" ]; then
+    if [ -f "ci/ui-$VER.patch" ]; then
+        UI_PATCH="ci/ui-$VER.patch"
+    elif [ -f "ci/ui-1.4.0.patch" ]; then
+        UI_PATCH="ci/ui-1.4.0.patch"
+    else
+        for PF in ci/ui-*.patch; do if [ -f "$PF" ]; then UI_PATCH="$PF"; fi; done
+    fi
+fi
+if [ -n "$UI_PATCH" ]; then
+    echo "应用补丁 ${UI_PATCH}"
+    patch -p1 --batch --forward -i "$UI_PATCH" > build/patch-ui.log 2>&1 || echo "ui patch 非零退出，继续"
     cat build/patch-ui.log || true
+else
+    echo "无需外壳补丁"
 fi
 
 UI_NOW=$(sha_of ui/main.m)
