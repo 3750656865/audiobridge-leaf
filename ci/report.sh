@@ -27,13 +27,23 @@ BODY=$(mktemp -t abnd-diag)
     echo '--- ci/ ---'
     ls -la ci 2>/dev/null || echo '(无 ci 目录)'
     echo '```'
-    for f in build/restore.log build/leaf-build.log build/ui-err.log; do
+    for f in build/restore.log build/patch-*.log build/leaf-build.log build/ui-err.log; do
         echo "#### $f"
         echo '```'
         if [ -f "$f" ]; then head -c 20000 "$f"; else echo '(无此文件)'; fi
         echo
         echo '```'
     done
+    echo "#### src/abnd-leaf.cpp 首尾摘要"
+    echo '```'
+    if [ -f src/abnd-leaf.cpp ]; then
+        wc -c src/abnd-leaf.cpp
+        shasum -a 256 src/abnd-leaf.cpp
+        sed -n '1,5p' src/abnd-leaf.cpp
+    else
+        echo '(无 src/abnd-leaf.cpp)'
+    fi
+    echo '```'
 } > "$BODY"
 
 SHORT=$(printf '%s' "${GITHUB_SHA:-unknown}" | cut -c1-7)

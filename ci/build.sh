@@ -11,13 +11,13 @@ VER="1.4.0"
 SRC="src/abnd-leaf.cpp"
 ARCH="x86_64"
 MINTARGET="12.0"
-# 内核源码预期指纹（确认压缩包解码 + 补丁应用后无损坏）
+# 内核源码最终预期指纹（1.3.0 → 1.4.0 全部补丁应用后）
 SRC_SHA="8887E68BCA7660EEE1BF400E3210298F20B0837EDC8707AEF583C1D2086B80CC"
 # 外壳源码预期指纹（ui/main.m 补丁应用后）
 UI_SHA="98040BCFD365DE69ACEF74C7AD392F388B14EC53FE59F042ACA3E51B468012DE"
 
 rm -rf build dist
-mkdir -p build src "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p build dist src "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 # --- 0. 内核源码：优先用 src/ 明文，没有就从 ci/ 压缩包还原 ---
 # 注意：ci/abnd-leaf.cpp.gz.b64 是单行长文本，LibreSSL 的 base64 需 -A（忽略换行），
@@ -44,21 +44,21 @@ if [ ! -f "$SRC" ]; then
     echo "##[endgroup]"
 fi
 
-# --- 0b. 增量补丁：指纹不符则按 ci/leaf-$VER.patch 升级（补丁已应用则自动跳过）---
-CUR_SHA=$(shasum -a 256 "$SRC" | awk '{print toupper($1)}')
-if [ "$CUR_SHA" != "$SRC_SHA" ] && [ -f "ci/leaf-$VER.patch" ]; then
-    echo "##[group]应用补丁 ci/leaf-$VER.patch"
-    echo "打补丁前 SHA256：$CUR_SHA"
-    if ! patch -p1 --batch --forward -i "ci/leaf-$VER.patch" > build/patch.log 2>&1; then
-        echo "::error::补丁应用失败（源码上下文不匹配）"
-        cat build/patch.log || true
-        exit 1
-    fi
-    cat build/patch.log || true
+# --- 0b. 增量补丁链：ci/leaf-*.patch 按文件名（即版本号）升序依次应用 ---
+# 压缩包里是早期基线源码，每个版本的改动各自一个补丁，必须按顺序全部打上；
+# 已经打过的补丁 --forward 会自动跳过；循环内忽略单步退出码，最终靠 SRC_SHA 定生死。
+for PF in ci/leaf-*.patch; do
+    [ -f "$PF" ] || continue
+    CUR=$(shasum -a 256 "$SRC" | awk '{print toupper($1)}')
+    if [ "$CUR" = "$SRC_SHA" ]; then break; fi
+    LOG="build/patch-$(basename "$PF" .patch).log"
+    echo "##[group]应用补丁 $PF（当前 SHA $CUR）"
+    patch -p1 --batch --forward -i "$PF" > "$LOG" 2>&1 || true
+    cat "$LOG" || true
     echo "##[endgroup]"
-else
-    echo "无需打补丁（源码已是新版或补丁不存在）"
-fi
+done
+# 补丁器在 Windows 上可能留下 CRLF，统一归一到 LF 后计算指纹
+if tr -d '\r' < "$SRC" > "build/src.lf" && [ -s "build/src.lf" ]; then cp "build/src.lf" "$SRC"; fi
 
 echo "源码行数：$(wc -l < "$SRC")"
 ACTUAL_SHA=$(shasum -a 256 "$SRC" | awk '{print toupper($1)}')
@@ -73,12 +73,8 @@ CUR_UI=$(shasum -a 256 ui/main.m | awk '{print toupper($1)}')
 if [ "$CUR_UI" != "$UI_SHA" ] && [ -f "ci/ui-$VER.patch" ]; then
     echo "##[group]应用补丁 ci/ui-$VER.patch"
     echo "打补丁前 ui/main.m SHA256：$CUR_UI"
-    if ! patch -p1 --batch --forward -i "ci/ui-$VER.patch" > build/ui-patch.log 2>&1; then
-        echo "::error::外壳补丁应用失败（源码上下文不匹配）"
-        cat build/ui-patch.log || true
-        exit 1
-    fi
-    cat build/ui-patch.log || true
+    patch -p1 --batch --forward -i "ci/ui-$VER.patch" > build/patch-ui.log 2>&1 || true
+    cat build/patch-ui.log || true
     echo "##[endgroup]"
 else
     echo "无需打外壳补丁（已是新版或补丁不存在）"
