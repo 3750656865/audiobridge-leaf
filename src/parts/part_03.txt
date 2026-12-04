@@ -1,0 +1,300 @@
+    if (changed)
+    {
+        printf("[delay] Hub 下发主机音频延迟 %d ms → 额外延迟 %d ms，总水位 %d ms\n",
+               ms, gExtraDelayMs, total);
+        fflush(stdout);
+    }
+}
+
+/// Hub 下发 "CFG <maxPpm>"：本端允许的最大变速幅度（ppm）。
+/// 0 表示禁止变速（退回「水位只增不减 + 硬裁」），供排障时对比用。
+void Leaf::onCfgCommand(const uint8_t* text, uint16_t len)
+{
+    char tmp[16] = {0};
+    int copyLen = len < (int)sizeof(tmp) - 1 ? (int)len : (int)sizeof(tmp) - 1;
+    memcpy(tmp, text, (size_t)copyLen);
+
+    int ppm = atoi(tmp);
+    if (ppm < 0) ppm = 0;
+    if (ppm > 20000) ppm = 20000; // 2% 已是听觉极限，再大就是明显变调
+
+    if (ppm != gMaxCatchupPpm)
+    {
+        gMaxCatchupPpm = ppm;
+        printf("[cfg] Hub 下发变速上限 %d ppm（%.2f%%）\n", ppm, ppm / 10000.0);
+        fflush(stdout);
+    }
+}
+
+/// 硬裁：把水位裁到 targetFrames。样本确实会丢，但只发生在「真积压」场景
+/// （Hub 卡顿、休眠恢复、用户把水位拉得很小），且裁完立刻安排 2ms 淡入盖住台阶。
+void Leaf::trimRing(size_t targetFrames, const char* why)
+{
+    const size_t avail = _ring.availFrames();
+    if (avail <= targetFrames) return;
+
+    const size_t dropped = _ring.skip((avail - targetFrames) * kChannels);
+    _fadeFrames.store(kFadeFramesAfterTrim);
+    _phase.store(0.0); // 数据已错位，相位清零从整数帧重新对齐
+    _trimCount++;
+    printf("[trim] %s：水位 %zu ms → %zu ms（丢 %zu 帧，已淡入）\n",
+           why,
+           (size_t)(avail * 1000 / kSampleRate),
+           (size_t)(targetFrames * 1000 / kSampleRate),
+           dropped / kChannels);
+    fflush(stdout);
+}
+
+// ── 链路状态（自动断联 / 自动重连） ─────────────────────────────────
+
+void Leaf::markLinkDown(const char* why)
+{
+    if (!_linkUp.exchange(false)) return; // 已处于断开态，不重复处理
+
+    // 立刻停播：清掉 Ring 水位与 AudioQueue 里残留的样本，
+    // 否则 Hub 已经停了，Mac 还会把缓冲里的声音播完。
+    _primed.store(false);
+    _lastSeq.store(0);
+    resetJitterWindow();
+    if (_aq)
+    {
+        AudioQueueStop(_aq, true);
+        // 重点：Stop(true) 会把队列里的 buffer 全部归还给客户端，队列随即变空，
+        // 此后再 AudioQueueStart 也不会触发回调（= 永久静音）。
+        // 记下「未挂载」状态，重连时由 refillQueue() 重新入队。
+        _buffersQueued.store(false);
+    }
+
+    // 丢掉 Ring 里残留的旧样本，避免重连后先播一段陈音
+    {
+        int16_t scratch[1024];
+        while (_ring.read(scratch, 512) > 0) { }
+    }
+
+    printf("[link] DOWN 已断开（%s）：停止播放，等待主机重新连接\n", why);
+    fflush(stdout);
+}
+
+void Leaf::markLinkUp(const char* why)
+{
+    if (_linkUp.exchange(true)) return; // 已连接，不重复处理
+
+    _primed.store(false); // 重新攒预缓冲，避免刚连上就欠载
+    _lastSeq.store(0);
+    resetJitterWindow();
+
+    // 先保证 buffer 挂在队列上，再 Start：Stop 之后队列是空的，
+    // 只 Start 不重挂 = 回调永远不来 = 必须重启进程才恢复出声。
+    refillQueue();
+    if (_aq) AudioQueueStart(_aq, nullptr);
+
+    printf("[link] UP 已连接（%s）：恢复播放（buffer %s）\n", why, _buffersQueued.load() ? "已挂载" : "挂载失败");
+    fflush(stdout);
+}
+
+/// 把已分配的 buffer 重新挂回 AudioQueue。幂等：已在队列上时直接返回。
+void Leaf::refillQueue()
+{
+    if (!_aq) return;
+    if (_buffersQueued.exchange(true)) return; // 已在队列上，重复入队会报 -66687
+
+    AudioQueueReset(_aq); // 清掉 Stop 之后的残留状态
+    for (int i = 0; i < kBufferCount; i++)
+    {
+        if (!_bufs[i]) { _buffersQueued.store(false); return; }
+        memset(_bufs[i]->mAudioData, 0, kBufferBytes);
+        _bufs[i]->mAudioDataByteSize = kBufferBytes;
+        AudioQueueEnqueueBuffer(_aq, _bufs[i], 0, nullptr);
+    }
+}
+
+// ── 音频输出 ────────────────────────────────────────────────────────
+
+void Leaf::aqCallback(void* ud, AudioQueueRef aq, AudioQueueBufferRef buf)
+{
+    auto* self = static_cast<Leaf*>(ud);
+    const size_t wantSamples = buf->mAudioDataBytesCapacity / sizeof(int16_t);
+    const size_t wantFrames = wantSamples / kChannels;
+    auto* dst = static_cast<int16_t*>(buf->mAudioData);
+
+    const size_t targetFrames = (size_t)gTargetBufferedFrames;
+
+    // ── v1.5.1 水位闭环：改用「变速重采样」，不再裁样本 ──
+    // 生产端用 Hub 的 48k 时钟，消费端用 Mac 的 48k 晶振，两者恒有 ppm 级漂移；
+    // 老实现超出 8ms 容差就成批 read 掉多余样本 = 主动丢音频，波形上留下台阶 = 咔哒。
+    // 现在把「水位偏差」换算成「消费速率偏差」：ppb 级调速，样本一个不丢。
+    {
+        const double availFrames = (double)self->_ring.availFrames();
+        const double errMs = (availFrames - (double)targetFrames) * 1000.0 / (double)kSampleRate;
+
+        // 一阶低通：把「4ms 包颗粒 + 收包抖动」造成的锯齿滤掉，交给控制器的是趋势
+        self->_errLp += (errMs - self->_errLp) * kErrLpAlpha;
+
+        self->_integPpm += self->_errLp * kIntegGainPpmPerMs;
+        if (self->_integPpm >  kIntegLimitPpm) self->_integPpm =  kIntegLimitPpm;
+        if (self->_integPpm < -kIntegLimitPpm) self->_integPpm = -kIntegLimitPpm;
+
+        double ppm = self->_errLp * kPropGainPpmPerMs + self->_integPpm;
+        const double lim = (double)gMaxCatchupPpm;
+        if (ppm >  lim) ppm =  lim;
+        if (ppm < -lim) ppm = -lim;
+        self->_speedPpm.store(ppm);
+    }
+
+    // 硬上限保护：只有真积压（Hub 卡顿 / 休眠恢复 / 用户把水位拉很小）才裁，并带淡入
+    if (self->_ring.availFrames() > targetFrames + (size_t)(kSampleRate * kHardTrimMarginMs / 1000))
+        self->trimRing(targetFrames, "积压超硬上限");
+
+    // 预缓冲：水位没到目标值就只送静音，避免一上来就周期性欠载
+    if (!self->_primed.load())
+    {
+        if (self->_ring.availFrames() >= targetFrames)
+        {
+            self->_primed.store(true);
+            self->_underStreak = 0;
+        }
+        else
+        {
+            memset(dst, 0, wantSamples * sizeof(int16_t));
+            buf->mAudioDataByteSize = (UInt32)(wantSamples * sizeof(int16_t));
+            AudioQueueEnqueueBuffer(aq, buf, 0, nullptr);
+            return;
+        }
+    }
+
+    // ── 变速消费：peek + 线性插值，输出 wantFrames 帧，按相位精确推进消费位置 ──
+    const double step = 1.0 + self->_speedPpm / 1e6;
+    static constexpr size_t kScratchFrames = 1024;
+    static thread_local int16_t src[kScratchFrames * kChannels];
+
+    size_t peekFrames = (size_t)((double)wantFrames * step) + 4;
+    if (peekFrames > kScratchFrames) peekFrames = kScratchFrames;
+
+    const size_t gotFrames = self->_ring.peek(src, peekFrames * kChannels) / kChannels;
+
+    size_t produced = 0;
+    double p = self->_phase.load();
+    while (produced < wantFrames)
+    {
+        const size_t i = (size_t)p;
+        if (i + 1 >= gotFrames) break;              // 数据不够：留给欠载分支补静音
+        const double f = p - (double)i;
+        const int16_t* a = src + i * kChannels;
+        const int16_t* b = a + kChannels;
+        int16_t* o = dst + produced * kChannels;
+        for (int c = 0; c < kChannels; c++)
+        {
+            const double v = (double)a[c] + ((double)b[c] - (double)a[c]) * f;
+            int iv = (int)(v + (v >= 0 ? 0.5 : -0.5)); // 四舍五入，避免长期截断拉出直流偏移
+            if (iv > 32767)  iv = 32767;
+            if (iv < -32768) iv = -32768;
+            o[c] = (int16_t)iv;
+        }
+        p += step;
+        produced++;
+    }
+
+    const size_t consumed = (size_t)p;
+    if (consumed > 0) self->_ring.skip(consumed * kChannels);
+    double phase = p - (double)consumed;
+    if (phase < 0.0) phase += 1.0;
+    if (phase >= 1.0) phase -= 1.0;
+    self->_phase.store(phase);
+
+    // 硬裁后的淡入：把波形台阶换成 2ms 的平滑爬升，听感上没有咔哒
+    int fade = self->_fadeFrames.load();
+    if (fade > 0)
+    {
+        const size_t n = ((size_t)fade < produced) ? (size_t)fade : produced;
+        for (size_t i = 0; i < n; i++)
+        {
+            const int32_t gain = (int32_t)((i * 256) / n); // 0..255
+            int16_t* o = dst + i * kChannels;
+            for (int c = 0; c < kChannels; c++)
+                o[c] = (int16_t)(((int32_t)o[c] * gain) >> 8);
+        }
+        const int left = fade - (int)n;
+        self->_fadeFrames.store(left > 0 ? left : 0);
+    }
+
+    if (produced < wantFrames)
+    {
+        // 欠载：补静音，保持 AudioQueue 连续运行（停启会引入爆音与设备重协商）
+        // 偶发一次不打断播放；连续欠载说明水位真不够，才退出 primed 重新攒
+        memset(dst + produced * kChannels, 0,
+               (wantFrames - produced) * kChannels * sizeof(int16_t));
+        self->_underruns++;
+        if (++self->_underStreak >= 3)
+        {
+            self->_underStreak = 0;
+            self->_primed.store(false);
+        }
+    }
+    else
+    {
+        self->_underStreak = 0;
+    }
+
+    buf->mAudioDataByteSize = (UInt32)(wantSamples * sizeof(int16_t));
+    AudioQueueEnqueueBuffer(aq, buf, 0, nullptr);
+}
+
+bool Leaf::setupAudio()
+{
+    AudioStreamBasicDescription fmt{};
+    fmt.mSampleRate = kSampleRate;
+    fmt.mFormatID = kAudioFormatLinearPCM;
+    fmt.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    fmt.mBytesPerPacket = kChannels * 2;
+    fmt.mFramesPerPacket = 1;
+    fmt.mBytesPerFrame = kChannels * 2;
+    fmt.mChannelsPerFrame = kChannels;
+    fmt.mBitsPerChannel = 16;
+
+    OSStatus st = AudioQueueNewOutput(&fmt, &Leaf::aqCallback, this,
+                                      nullptr, nullptr, 0, &_aq);
+    if (st != noErr)
+    {
+        fprintf(stderr, "[audio] AudioQueueNewOutput 失败：%d\n", (int)st);
+        return false;
+    }
+
+    for (int i = 0; i < kBufferCount; i++)
+    {
+        AudioQueueBufferRef buf = nullptr;
+        st = AudioQueueAllocateBuffer(_aq, kBufferBytes, &buf);
+        if (st != noErr) { fprintf(stderr, "[audio] AllocateBuffer 失败：%d\n", (int)st); return false; }
+        memset(buf->mAudioData, 0, kBufferBytes);
+        buf->mAudioDataByteSize = kBufferBytes;
+        _bufs[i] = buf;   // 记住指针：Stop 之后要靠它重新入队
+        AudioQueueEnqueueBuffer(_aq, buf, 0, nullptr);
+    }
+    _buffersQueued.store(true);
+
+    st = AudioQueueStart(_aq, nullptr);
+    if (st != noErr) { fprintf(stderr, "[audio] AudioQueueStart 失败：%d\n", (int)st); return false; }
+
+    printf("[audio] 输出就绪：%d Hz / %d ch / S16，缓冲 %d ms\n",
+           kSampleRate, kChannels, kBufferCount * kBufferFrames * 1000 / kSampleRate);
+    return true;
+}
+
+void Leaf::onAudio(uint32_t seq, const uint8_t* payload, uint16_t len, uint64_t playAtHubNs, uint8_t flags)
+{
+    _rxPackets++;
+    if (len != kPayloadBytes) return;
+
+    // playAt=0 表示发送端未指定时间轴，退化为「立即入队」
+    // v1.5.2：补包不走迟到判定。它天然比原包晚（至少晚 kResendWaitMs），
+    // 按原时间轴判它迟到再丢掉，等于白补一次 —— 那 4ms 空洞照样留着。
+    // 让它插回重排窗口的正确位置，多出来的那几毫秒交给变速闭环吃掉（这正是「不丢包」的做法）。
+    const bool isResend = (flags & kFlagNackReply) != 0;
+    if (!isResend && playAtHubNs != 0 && _bestRttNs.load() != INT64_MAX)
+    {
+        int64_t localPlayAt = hubToLocal(playAtHubNs);
+        int64_t late = (int64_t)nowNs() - localPlayAt;
+        if (late > kLateToleranceNs)
+        {
+            _lateDropped++;
+            // 连续迟到 = 本地记录的时钟偏移已过期（Hub 重启 / 主机长时间休眠后恢复）。
+            // 此时如果一直丢包就永远没声音，所以攒满 50 包（约 200ms）就清掉同步结果，
