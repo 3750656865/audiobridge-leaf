@@ -1,0 +1,300 @@
+                markLinkDown("Hub 主动断开");
+            // Hub 说 DELAY <ms>：改额外播放延迟（真正推迟出声的落点是水位）
+            else if (payloadLen > 6 && memcmp(payload, "DELAY ", 6) == 0)
+                onDelayCommand(payload + 6, (uint16_t)(payloadLen - 6));
+            // Hub 说 CFG <maxPpm>：下发变速上限（v1.5.1 配置包）
+            else if (payloadLen > 4 && memcmp(payload, "CFG ", 4) == 0)
+                onCfgCommand(payload + 4, (uint16_t)(payloadLen - 4));
+        }
+
+        // 每 2 秒打印一次状态
+        uint64_t now = nowNs();
+        if (now - lastReport > 2'000'000'000ULL)
+        {
+            lastReport = now;
+            // v1.5.2：丢包(真丢) 现在是「重传也救不回来」的包数，正常应为 0；
+            // 补回 是 NACK 救回来的包数（有网络抖动时非 0 反而正常）。
+            printf("[stat] 链路 %s  收包 %llu  迟到丢弃 %llu  欠载 %llu  真丢 %llu  补回 %llu  水位 %zu ms  "
+                   "变速 %+.0f ppm  硬裁 %llu  RTT %.2f ms\n",
+                   _linkUp.load() ? "UP" : "DOWN",
+                   (unsigned long long)_rxPackets.load(),
+                   (unsigned long long)_lateDropped.load(),
+                   (unsigned long long)_underruns.load(),
+                   (unsigned long long)_giveup.load(),
+                   (unsigned long long)_recovered.load(),
+                   _ring.availFrames() * 1000 / kSampleRate,
+                   _speedPpm.load(),
+                   (unsigned long long)_trimCount.load(),
+                   ms(_bestRttNs.load() == INT64_MAX ? 0 : _bestRttNs.load()));
+            fflush(stdout);
+        }
+    }
+}
+
+bool Leaf::start()
+{
+    if (!openSocket()) return false;
+    if (!setupAudio()) return false;
+
+    std::thread([this] { pingLoop(); }).detach();
+    receiveLoop();
+    return true;
+}
+
+// ───────────────────────────── 设备枚举 ─────────────────────────────
+
+static void listDevices()
+{
+    AudioObjectPropertyAddress addr{
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, nullptr, &size) != noErr)
+    {
+        fprintf(stderr, "无法枚举音频设备\n");
+        return;
+    }
+
+    UInt32 count = size / sizeof(AudioDeviceID);
+    std::vector<AudioDeviceID> ids(count);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &size, ids.data()) != noErr)
+        return;
+
+    AudioDeviceID def = 0;
+    UInt32 defSize = sizeof(def);
+    AudioObjectPropertyAddress defAddr{
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &defAddr, 0, nullptr, &defSize, &def);
+
+    printf("可用输出设备（Leaf 固定使用系统默认设备，请在「系统偏好设置 → 声音」里切换）：\n");
+    for (auto id : ids)
+    {
+        CFStringRef name = nullptr;
+        UInt32 nameSize = sizeof(name);
+        AudioObjectPropertyAddress nameAddr{
+            kAudioObjectPropertyName,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectGetPropertyData(id, &nameAddr, 0, nullptr, &nameSize, &name) != noErr || !name)
+            continue;
+
+        char cname[256] = {0};
+        CFStringGetCString(name, cname, sizeof(cname), kCFStringEncodingUTF8);
+        CFRelease(name);
+
+        printf("  %s %s\n", id == def ? "[默认]" : "      ", cname);
+    }
+}
+
+// ───────────────────────── 局域网 Hub 自动发现 ─────────────────────────
+
+// ── 网卡信息（用于广播寻址与网段扫描）──
+struct NetIf
+{
+    std::string name;   // 接口名，如 en0 / utun3
+    std::string ip;     // 点分十进制
+    uint32_t addr;      // 主机序
+    uint32_t mask;      // 主机序
+    bool usable;        // 是否可能承载局域网流量
+};
+
+// 169.254.0.0/16 是链路本地地址（网线没插好、DHCP 没拿到租约时系统自赋的），
+// utun/bridge/awdl/llw/ap/vmenet 这些是 VPN、隔空播放、个人热点、虚拟机的虚拟口。
+// 它们不可能有 Hub —— 排在后面并跳过探测，否则 254 个 PING 打出去只会白等一轮超时。
+static bool isVirtualIfName(const std::string& n)
+{
+    static const char* kPrefixes[] = {
+        "utun", "bridge", "awdl", "llw", "ap", "vmenet", "gif", "stf", "anpi", "ipsec"
+    };
+    for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i)
+    {
+        const size_t len = strlen(kPrefixes[i]);
+        if (n.size() >= len && n.compare(0, len, kPrefixes[i]) == 0) return true;
+    }
+    return false;
+}
+
+static std::vector<NetIf> enumIpv4Interfaces()
+{
+    std::vector<NetIf> out;
+    struct ifaddrs* ifa = nullptr;
+    if (getifaddrs(&ifa) != 0) return out;
+
+    for (struct ifaddrs* p = ifa; p != nullptr; p = p->ifa_next)
+    {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        if (!(p->ifa_flags & IFF_UP)) continue;
+        if (p->ifa_flags & IFF_LOOPBACK) continue;
+
+        NetIf n{};
+        n.name = p->ifa_name ? p->ifa_name : "";
+        n.addr = ntohl(((sockaddr_in*)p->ifa_addr)->sin_addr.s_addr);
+        n.mask = p->ifa_netmask ? ntohl(((sockaddr_in*)p->ifa_netmask)->sin_addr.s_addr) : 0xFFFFFF00u;
+        if (n.mask == 0) n.mask = 0xFFFFFF00u;
+
+        char buf[64] = {0};
+        ::inet_ntop(AF_INET, &((sockaddr_in*)p->ifa_addr)->sin_addr, buf, sizeof(buf));
+        n.ip = buf;
+        if (n.ip == "0.0.0.0") continue;
+
+        const bool linkLocal = (n.addr & 0xFFFF0000u) == 0xA9FE0000u;   // 169.254/16
+        n.usable = !linkLocal && !isVirtualIfName(n.name);
+
+        bool dup = false;
+        for (size_t i = 0; i < out.size(); ++i) if (out[i].addr == n.addr) { dup = true; break; }
+        if (!dup) out.push_back(n);
+    }
+
+    freeifaddrs(ifa);
+
+    // 真实网卡优先：广播是并发的，谁先出网谁先被 Hub 看到
+    std::stable_sort(out.begin(), out.end(), [](const NetIf& a, const NetIf& b) {
+        return a.usable && !b.usable;
+    });
+    return out;
+}
+
+// ── 上次成功的 Hub 落盘到 ~/.audiobridge-leaf.conf，重连时先试它（秒连）──
+static std::string hubCacheFile()
+{
+    const char* home = getenv("HOME");
+    return std::string(home && *home ? home : ".") + "/.audiobridge-leaf.conf";
+}
+
+static bool isIpv4Text(const std::string& s)
+{
+    struct in_addr a{};
+    return s.size() >= 7 && s.size() <= 15 && ::inet_pton(AF_INET, s.c_str(), &a) == 1;
+}
+
+static std::string loadCachedHub()
+{
+    FILE* f = fopen(hubCacheFile().c_str(), "r");
+    if (!f) return "";
+
+    char line[64] = {0};
+    const char* ok = fgets(line, sizeof(line), f);
+    fclose(f);
+    if (!ok) return "";
+
+    std::string s(line);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t'))
+        s.pop_back();
+
+    return isIpv4Text(s) ? s : "";
+}
+
+static void saveCachedHub(const std::string& ip)
+{
+    FILE* f = fopen(hubCacheFile().c_str(), "w");
+    if (!f) return;
+    fprintf(f, "%s\n", ip.c_str());
+    fclose(f);
+}
+
+static void forgetCachedHub()
+{
+    ::unlink(hubCacheFile().c_str());
+}
+
+// ── 三段式自动发现 ──────────────────────────────────────────────
+//  1) 缓存：上次成功的 Hub，单播 700ms —— 重启场景基本 1 帧内命中
+//  2) 广播：全网广播 + 各网卡定向广播，3 轮 × 700ms —— 首次连接的主路径
+//  3) 扫描：本机所在 /24 段 1..254 逐地址单播，1.4s —— 路由器丢广播时的兜底
+//  日志统一走 stderr，stdout 只留结果，便于 HUB=$(./abnd-leaf --discover)
+static std::string discoverHub(uint16_t port)
+{
+    const int s = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) { perror("socket(discover)"); return ""; }
+
+    int on = 1;
+    setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char*)&on, sizeof(on));
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
+
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = 0;
+    if (::bind(s, (sockaddr*)&local, sizeof(local)) != 0)
+    {
+        perror("bind(discover)");
+        ::close(s);
+        return "";
+    }
+
+    // 最小 PING：Hub 对 PING 只做「注册节点 + 回 PONG」
+    uint8_t pkt[kHeaderSize + kNameFieldMax + kHmacSize];
+    memset(pkt, 0, sizeof(pkt));
+    const char* name = leafDisplayName();
+    const size_t nameLen = strlen(name);
+    wr32(pkt, kMagic);
+    wr16(pkt + 4, kVersion);
+    wr16(pkt + 6, kTypePing);
+    wr32(pkt + 8, 1);
+    wr16(pkt + 24, (uint16_t)nameLen);
+    pkt[26] = kCodecPcmS24Le;
+    memcpy(pkt + kHeaderSize, name, nameLen);
+    const size_t pktLen = kHeaderSize + nameLen + kHmacSize;
+
+    const std::vector<NetIf> ifs = enumIpv4Interfaces();
+
+    // addr 为网络字节序
+    auto sendPing = [&](uint32_t addrNetOrder) {
+        sockaddr_in to{};
+        to.sin_family = AF_INET;
+        to.sin_port = htons(port);
+        to.sin_addr.s_addr = addrNetOrder;
+        ::sendto(s, pkt, pktLen, 0, (sockaddr*)&to, sizeof(to));
+    };
+
+    // 在 waitMs 内等第一个 PONG，返回其来源 IP；超时返回空串
+    auto collect = [&](int waitMs) -> std::string {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
+        for (;;)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return "";
+
+            int left = (int)std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            if (left <= 0) return "";
+
+            pollfd pf{ s, POLLIN, 0 };
+            if (::poll(&pf, 1, left) <= 0) return "";
+
+            for (;;)
+            {
+                sockaddr_in from{};
+                socklen_t fl = sizeof(from);
+                uint8_t buf[2048];
+                const ssize_t n = ::recvfrom(s, buf, sizeof(buf), MSG_DONTWAIT, (sockaddr*)&from, &fl);
+                if (n < 0) break;
+                if (n < kHeaderSize) continue;
+                if (rd32(buf) != kMagic || rd16(buf + 6) != kTypePong) continue;
+
+                char ip[64] = {0};
+                ::inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+                return std::string(ip);
+            }
+        }
+    };
+
+    // 1) 缓存
+    const std::string cached = loadCachedHub();
+    if (!cached.empty())
+    {
+        struct in_addr a{};
+        if (::inet_pton(AF_INET, cached.c_str(), &a) == 1)
+        {
+            fprintf(stderr, "[发现] 1/3 试上次的 Hub %s ...\n", cached.c_str());
+            sendPing(a.s_addr);
+            std::string hit = collect(700);
+            if (!hit.empty())
+            {
+                fprintf(stderr, "[发现] 命中（缓存）\n");
