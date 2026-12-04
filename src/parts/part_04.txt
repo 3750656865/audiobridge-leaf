@@ -1,0 +1,300 @@
+            // 后续包不再做迟到判定直接进缓冲，PING/PONG 会重新测出偏移。
+            if (++_lateStreak >= 50)
+            {
+                _lateStreak = 0;
+                _bestRttNs.store(INT64_MAX);
+                printf("[clk] 连续迟到 %llu 包，重置时钟同步并恢复出声\n",
+                       (unsigned long long)_lateDropped.load());
+                fflush(stdout);
+            }
+            return; // 迟到的包会破坏时间轴，直接丢
+        }
+        _lateStreak = 0;
+    }
+
+    // 水位保护（v1.5.1）：只在「目标 + 200ms」这种真积压时才裁。
+    // 老阈值是「目标 + 12ms」，等于每收到一批抖动包就主动丢一次音频——那正是噪音来源。
+    // 正常漂移与短时抖动现在全部交给 aqCallback 的变速闭环消化。
+    {
+        const size_t target = (size_t)gTargetBufferedFrames;
+        const size_t guard = target + (size_t)(kSampleRate * kHardTrimMarginMs / 1000);
+        if (_ring.availFrames() > guard)
+            trimRing(target, "收包积压超硬上限");
+    }
+
+    // S24LE → S16LE
+    static thread_local int16_t conv[kSamplesPerPacket];
+    if (flags & kFlagSilence)
+    {
+        memset(conv, 0, sizeof(conv));
+    }
+    else
+    {
+        for (int i = 0; i < kSamplesPerPacket; i++)
+        {
+            const uint8_t* p = payload + i * 3;
+            int32_t v = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+            if (v & 0x800000) v |= ~0xFFFFFF; // 符号扩展
+            conv[i] = (int16_t)(v >> 8);      // 24 → 16 bit
+        }
+    }
+
+    // ── v1.5.2：先进重排窗口，由 flushPending 按 seq 顺序写 ring ──
+    // 直接写 ring 的旧做法有个致命问题：重传补回来的包只能贴在队尾，
+    // 声音会前后错位（比丢一小段更刺耳）。窗口里按 seq 落位就没这个问题。
+    bool filledGap = false;
+    {
+        std::lock_guard<std::mutex> lk(_pendMutex);
+
+        if (_nextSeq == 0) { _nextSeq = seq; _highestSeq = seq; }
+
+        // Hub 侧 seq 归零（Hub 重启 / 换主机做发送端）：整窗重置，
+        // 否则新包全被判成"早已播过的旧包"，直接变成永久静音。
+        if (seq + 1000u < _nextSeq)
+        {
+            memset(_pendValid, 0, sizeof(_pendValid));
+            _nextSeq = seq;
+            _highestSeq = seq;
+            _gapSinceNs = 0;
+            _gapTries = 0;
+        }
+
+        if (seq < _nextSeq) return;                       // 重复包 / 已播过的补包，丢
+        if (seq - _nextSeq >= (uint32_t)kJitterWindow) return; // 超前过多（时钟跳变），丢
+
+        const int slot = (int)(seq % kJitterWindow);
+        if (_pendValid[slot] && _pend[slot].seq == seq) return; // 原件与补包撞车
+
+        if (seq == _nextSeq && _gapSinceNs != 0) filledGap = true; // 这个缺口是被补回来的
+
+        _pend[slot].seq = seq;
+        memcpy(_pend[slot].samples, conv, sizeof(conv));
+        _pendValid[slot] = true;
+        if (seq > _highestSeq) _highestSeq = seq;
+    }
+
+    if (filledGap) _recovered++;
+    flushPending();
+}
+
+/// 断联 / 重连时清空重排窗口：旧链路的 seq 编号已经作废，
+/// 留着会让新链路的包被判成「早已播过的旧包」而全部丢弃（表现就是没声音）。
+void Leaf::resetJitterWindow()
+{
+    std::lock_guard<std::mutex> lk(_pendMutex);
+    memset(_pendValid, 0, sizeof(_pendValid));
+    _nextSeq = 0;
+    _highestSeq = 0;
+    _gapSinceNs = 0;
+    _gapTries = 0;
+}
+
+/// 把重排窗口里「连续可播」的包依次写进 ring。遇到第一个缺口就停（等重传或超时跳过）。
+void Leaf::flushPending()
+{
+    std::lock_guard<std::mutex> lk(_pendMutex);
+    while (true)
+    {
+        const int slot = (int)(_nextSeq % kJitterWindow);
+        if (!_pendValid[slot] || _pend[slot].seq != _nextSeq) break;
+
+        _pendValid[slot] = false;
+        _ring.write(_pend[slot].samples, kSamplesPerPacket);
+        _nextSeq++;
+        _gapSinceNs = 0;   // 队首推进了，之前的缺口等待作废
+        _gapTries = 0;
+    }
+}
+
+/// 缺口检测：够久没到就 NACK 点名要包，等太久就判真丢跳过。
+/// 只在接收线程调用（poll 超时 5ms 一次 + 每次收到包后各一次）。
+void Leaf::checkResend()
+{
+    std::vector<uint32_t> want;
+    {
+        std::lock_guard<std::mutex> lk(_pendMutex);
+
+        // 连续丢包时逐个判定，最多一次处理 8 个：
+        // 否则"一个缺口等满 60ms"会连锁把后面的包全部拖过播放时刻
+        for (int guard = 0; guard < 8; guard++)
+        {
+            if (_nextSeq == 0 || _highestSeq <= _nextSeq)
+            {
+                _gapSinceNs = 0;
+                _gapTries = 0;
+                break;
+            }
+
+            const uint64_t now = nowNs();
+            if (_gapSinceNs == 0) { _gapSinceNs = now; _gapTries = 0; }
+
+            const uint64_t waited = now - _gapSinceNs;
+            if (waited >= (uint64_t)resendDeadlineMs() * 1'000'000ULL)
+            {
+                // 重传也救不回来：跳过这一包。这是整个链路唯一还会出现 4ms 空洞的地方。
+                _nextSeq++;
+                _giveup++;
+                _seqGaps++;
+                _gapSinceNs = 0;
+                _gapTries = 0;
+                continue;
+            }
+
+            if (waited >= (uint64_t)kResendWaitMs * 1'000'000ULL && _gapTries < resendMaxTries())
+            {
+                _gapTries++;
+                want.push_back(_nextSeq);
+            }
+            break;   // 还在等重传，这次到此为止
+        }
+    }
+
+    flushPending();          // 放弃的缺口推进后，后面的包可能已经能播了
+    if (!want.empty()) sendNack(want);
+}
+
+/// 发 NACK 点名包：payload 为 ASCII「NACK <seq>[,<seq>...]」，Hub 据此从缓存里补发。
+void Leaf::sendNack(const std::vector<uint32_t>& seqs)
+{
+    if (_sock < 0 || seqs.empty() || seqs.size() > 16) return;
+
+    char text[96];
+    int n = snprintf(text, sizeof(text), "NACK ");
+    for (size_t i = 0; i < seqs.size(); i++)
+    {
+        const int room = (int)sizeof(text) - n - 1;
+        if (room <= 2) break;
+        n += snprintf(text + n, (size_t)room, i ? ",%u" : "%u", seqs[i]);
+    }
+    if (n <= 5) return;
+
+    uint8_t pkt[kHeaderSize + 96 + kHmacSize];
+    memset(pkt, 0, sizeof(pkt));
+    wr32(pkt, kMagic);
+    wr16(pkt + 4, kVersion);
+    wr16(pkt + 6, kTypeNack);
+    wr32(pkt + 8, seqs[0]);
+    wr64(pkt + 12, 0);
+    wr32(pkt + 20, 0);
+    wr16(pkt + 24, (uint16_t)n);
+    pkt[26] = kCodecPcmS24Le;
+    pkt[27] = 0;
+    memcpy(pkt + kHeaderSize, text, (size_t)n);
+
+    // 尾部这 8 字节与 PING 同样的 HMAC 占位：Hub 未启用密钥时忽略，启用时本包会被丢（与 PING 一致）
+    ::sendto(_sock, pkt, (size_t)(kHeaderSize + n + kHmacSize), 0,
+             (sockaddr*)&_hubAddr, sizeof(_hubAddr));
+
+    _nackReq++;
+    for (uint32_t s : seqs) printf("[retx] 点名补包 seq=%u（第 %d 次）\n", s, _gapTries);
+    fflush(stdout);
+}
+
+// ── 接收循环 ────────────────────────────────────────────────────────
+
+void Leaf::receiveLoop()
+{
+    std::vector<uint8_t> buf(2048);
+    uint64_t lastReport = nowNs();
+
+    while (_running)
+    {
+        pollfd pfd{ _sock, POLLIN, 0 };
+        // v1.5.2：从 500ms 缩短到 5ms。缺口检测（NACK 点名）要靠这个节拍跑，
+        // 500ms 一次的话丢包要等半秒才发现，重传已经毫无意义。
+        int pr = ::poll(&pfd, 1, 5);
+
+        if (pr == 0)
+        {
+            checkResend();   // 没包也要盯缺口：这段时间正是丢包暴露的时候
+            // 500ms 没包：检查 Hub 是否已经走了（崩溃、断网、被切到别的设备）
+            uint64_t last = _lastRecvNs.load();
+            if (_linkUp.load() && last != 0 && nowNs() - last > kLinkTimeoutNs)
+                markLinkDown("Hub 无响应");
+
+            // 断联后不躺平：定期重新广播发现主机。
+            // 覆盖 Hub 重启换 IP（DHCP 重分配）、换一台 Windows 做主机这两种情况，
+            // 否则 Leaf 会拿着旧 IP 一直等下去（界面显示「等待主机连接」但永远连不回）。
+            if (!_linkUp.load())
+            {
+                if (_downSinceNs == 0) _downSinceNs = nowNs();
+                else if (nowNs() - _downSinceNs > kRediscoverNs)
+                {
+                    _downSinceNs = nowNs();
+                    std::string ip = discoverHub(_hubPort);
+                    if (!ip.empty())
+                    {
+                        if (ip != _hubIp)
+                        {
+                            _hubIp = ip;
+                            _hubAddr.sin_addr.s_addr = inet_addr(ip.c_str());
+                            printf("[link] WAIT 主机地址变更为 %s，正在重新连接…\n", ip.c_str());
+                        }
+                        else
+                        {
+                            printf("[link] WAIT 等待主机连接…（主机 %s 暂未恢复分发）\n", ip.c_str());
+                        }
+                        fflush(stdout);
+                    }
+                    else
+                    {
+                        printf("[link] WAIT 等待主机连接…（未发现主机，稍后继续探测）\n");
+                        fflush(stdout);
+                    }
+                }
+            }
+            else
+            {
+                _downSinceNs = 0;
+            }
+            continue;
+        }
+        if (pr < 0) continue; // 被信号打断等情况
+
+        sockaddr_in from{};
+        socklen_t fromLen = sizeof(from);
+        ssize_t n = ::recvfrom(_sock, buf.data(), buf.size(), 0, (sockaddr*)&from, &fromLen);
+        if (n < kHeaderSize) continue;
+
+        if (rd32(buf.data()) != kMagic) continue;
+        if (rd16(buf.data() + 4) != kVersion) continue;
+
+        _lastRecvNs.store(nowNs()); // 任何合法包都算链路存活
+
+        uint16_t type = rd16(buf.data() + 6);
+        uint32_t seq = rd32(buf.data() + 8);
+        uint64_t playAt = rd64(buf.data() + 12);
+        uint16_t payloadLen = rd16(buf.data() + 24);
+        uint8_t flags = buf[27];
+
+        if (kHeaderSize + payloadLen > (size_t)n) continue;
+        const uint8_t* payload = buf.data() + kHeaderSize;
+
+        if (type == kTypePong)
+        {
+            uint64_t sendAt = 0;
+            {
+                std::lock_guard<std::mutex> lk(_pingMutex);
+                for (auto it = _pendingPings.rbegin(); it != _pendingPings.rend(); ++it)
+                    if (it->first == seq) { sendAt = it->second; _pendingPings.erase(std::next(it).base()); break; }
+            }
+            if (sendAt) onPong(playAt, sendAt); // PONG 把 Hub 当前时钟放在 playAt 字段
+            markLinkUp("收到 Hub 心跳");
+        }
+        else if (type == kTypeAudioS2C)
+        {
+            _lastSeq.store(seq);
+            markLinkUp("收到音频流");
+            onAudio(seq, payload, payloadLen, playAt, flags);
+            checkResend();   // 收包后立刻判缺口：4ms 一包，光等 poll 超时太慢
+        }
+        else if (type == kTypeCalib)
+        {
+            // Hub 的延迟探测：收到立刻回，Hub 用 t1/t4 算 RTT，本端不参与计算
+            onCalib(seq);
+            markLinkUp("收到校准探测");
+        }
+        else if (type == kTypeCtl)
+        {
+            // Hub 说 BYE：对面已经主动停止分发，本端立即断联（不退出，继续 PING 等重连）
+            if (payloadLen >= 3 && memcmp(payload, "BYE", 3) == 0)
