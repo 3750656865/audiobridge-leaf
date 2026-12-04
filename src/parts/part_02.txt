@@ -1,0 +1,300 @@
+    size_t skip(size_t n)
+    {
+        std::lock_guard<std::mutex> lk(_m);
+        size_t take = n < _count ? n : _count;
+        _tail = (_tail + take) % _cap;
+        _count -= take;
+        return take;
+    }
+
+    size_t availFrames()
+    {
+        std::lock_guard<std::mutex> lk(_m);
+        return _count / kChannels;
+    }
+
+    uint64_t overflowDropped()
+    {
+        std::lock_guard<std::mutex> lk(_m);
+        return _overflowDropped;
+    }
+
+private:
+    std::vector<int16_t> _buf;
+    size_t _cap;
+    size_t _head = 0, _tail = 0, _count = 0;
+    uint64_t _overflowDropped = 0;
+    std::mutex _m;
+};
+
+// ───────────────────────────── Leaf 主体 ─────────────────────────────
+
+// 前向声明：定义在文件末尾（设备枚举之后），断联重连时需要调用
+static std::string discoverHub(uint16_t port);
+
+class Leaf
+{
+public:
+    Leaf(std::string hubIp, uint16_t port)
+        : _hubIp(std::move(hubIp)), _hubPort(port),
+          _ring(kSampleRate * kChannels * 8) // v1.5.3：2s → 8s 容量，装得下「预缓冲几秒」的目标水位
+    {
+    }
+
+    ~Leaf()
+    {
+        _running = false;
+        if (_aq) { AudioQueueStop(_aq, true); AudioQueueDispose(_aq, true); }
+        if (_sock >= 0) ::close(_sock);
+    }
+
+    bool start();
+
+private:
+    // 网络
+    bool openSocket();
+    void pingLoop();
+    void receiveLoop();
+
+    // 时钟
+    void onPong(uint64_t hubNowNs, uint64_t pingSendLocalNs);
+    void onCalib(uint32_t seq);                                   // 回 CALIB_RESP
+    void onDelayCommand(const uint8_t* text, uint16_t len);        // 解析 "DELAY <ms>"
+    void onCfgCommand(const uint8_t* text, uint16_t len);          // 解析 "CFG <maxPpm>"
+    void trimRing(size_t targetFrames, const char* why);           // 硬裁（仅防炸/手动收窄水位）
+    int64_t hubToLocal(uint64_t hubNs) const { return (int64_t)hubNs - _offsetNs.load(); }
+
+    // 音频
+    bool setupAudio();
+    void refillQueue();   // Stop 之后 buffer 被归还，重连时必须重新挂回队列并 Start
+    void onAudio(uint32_t seq, const uint8_t* payload, uint16_t len, uint64_t playAtHubNs, uint8_t flags);
+    static void aqCallback(void* ud, AudioQueueRef aq, AudioQueueBufferRef buf);
+
+    // v1.5.2 重排 / 重传（全部在接收线程里跑，_pendMutex 保护窗口）
+    void flushPending();                                  // 连续可播的包按序写进 ring
+    void checkResend();                                   // 缺口检测 → NACK 点名 / 超时放弃
+    void sendNack(const std::vector<uint32_t>& seqs);      // 发 「NACK <seq>[,<seq>...]」
+    void resetJitterWindow();                             // 断联/重连时清空重排窗口
+
+    // 链路状态：任一端断开 → 立刻停播（自动断联），恢复收包 → 自动重连
+    void markLinkDown(const char* why);
+    void markLinkUp(const char* why);
+    /// Hub 连续这么久没有任何包就认为链路断开（Hub 静音时仍在发保活包，故 2s 足以判定）
+    static constexpr uint64_t kLinkTimeoutNs = 2'000'000'000ULL;
+
+    std::string _hubIp;
+    uint16_t _hubPort;
+    int _sock = -1;
+    sockaddr_in _hubAddr{};
+
+    std::atomic<bool> _running{true};
+    std::atomic<int64_t> _offsetNs{0};      // Hub 时钟 - 本地时钟
+    std::atomic<int64_t> _bestRttNs{INT64_MAX};
+    std::atomic<bool> _bootstrapped{false}; // PING 是否已进入 2s 慢速保活
+    std::atomic<bool> _primed{false};       // 预缓冲是否已攒够
+    uint64_t _startedNs = nowNs();
+
+    // 音频输出
+    AudioQueueRef _aq = nullptr;
+    static constexpr int kBufferCount = 3;
+    static constexpr int kBufferFrames = 480;      // 10 ms
+    static constexpr int kBufferBytes = kBufferFrames * kChannels * 2;
+
+    // AudioQueueStop(true) 会把队列里所有 buffer 归还给客户端，此后回调不再触发。
+    // 所以必须记住这些 buffer，重连时重新 enqueue，否则会永久静音（必须重启进程才好）。
+    AudioQueueBufferRef _bufs[kBufferCount] = {};
+    std::atomic<bool> _buffersQueued{false};   // buffer 是否已挂在 AudioQueue 上
+
+    SampleRing _ring;
+
+    // ── v1.5.2 重排窗口（只在接收线程读写，_pendMutex 保护） ──
+    // 为什么不直接写 ring：重传补回来的包要按 seq 插回原本的位置，
+    // 一旦直接写进 ring，补包只能贴到队尾 → 声音顺序错乱（比丢包更难受）。
+    struct PendingPkt { uint32_t seq; int16_t samples[kSamplesPerPacket]; };
+    std::mutex _pendMutex;
+    PendingPkt _pend[kJitterWindow];
+    bool _pendValid[kJitterWindow] = {};
+    uint32_t _nextSeq = 0;         // 下一个要写进 ring 的 seq（0 = 还没收到首包）
+    uint32_t _highestSeq = 0;      // 已收到的最大 seq（> _nextSeq 说明中间有缺口）
+    uint64_t _gapSinceNs = 0;      // 当前缺口首次被发现的时刻
+    int _gapTries = 0;             // 当前缺口已点名次数
+    std::atomic<uint64_t> _nackReq{0};    // 发出 NACK 的次数
+    std::atomic<uint64_t> _recovered{0};  // 靠重传救回来的包数
+    std::atomic<uint64_t> _giveup{0};     // 重传也救不回来、只能跳过的包数
+
+    // ── v1.5.1 变速同步状态（只在 AudioQueue 回调线程读写，除 _fadeFrames） ──
+    std::atomic<double> _phase{0.0};   // 重采样相位：相对 ring 队首的小数帧偏移，∈[0,1)
+    double _errLp = 0.0;               // 水位偏差一阶低通（ms），滤掉 4ms 收包颗粒
+    double _integPpm = 0.0;            // PI 积分项（ppm）：负责吃掉两台机器的晶振漂移
+    std::atomic<double> _speedPpm{0.0}; // 当前生效的速率偏差（正=加速消费；stat 线程只读）
+    std::atomic<int> _fadeFrames{0};   // 硬裁后需要淡入的帧数（2ms），盖住波形台阶
+
+    // 统计
+    std::atomic<uint64_t> _rxPackets{0};
+    std::atomic<uint64_t> _trimCount{0};   // 硬裁次数（v1.5.1；正常应长期为 0）
+    std::atomic<uint64_t> _lateDropped{0};
+    std::atomic<int> _lateStreak{0};   // 连续迟到包数（用于判定时钟偏移过期）
+    std::atomic<uint64_t> _underruns{0};
+    int _underStreak = 0;   // 连续欠载次数（仅 AudioQueue 回调线程读写）
+    std::atomic<uint64_t> _seqGaps{0};
+    std::atomic<uint32_t> _lastSeq{0};
+    std::atomic<uint64_t> _pingSeq{0};
+    std::mutex _pingMutex;
+    std::vector<std::pair<uint32_t, uint64_t>> _pendingPings; // seq -> 发送时刻
+
+    // 链路（连接）状态
+    std::atomic<bool> _linkUp{false};
+    std::atomic<uint64_t> _lastRecvNs{0};  // 最近一次收到 Hub 任意合法包
+    uint64_t _downSinceNs = 0;             // 断联起始时刻，用于触发重新发现主机
+    /// 断联持续这么久就重新广播一次找主机（Hub 重启换了 IP / 换台机器的情况）
+    static constexpr uint64_t kRediscoverNs = 10'000'000'000ULL;
+};
+
+// ── 网络 ────────────────────────────────────────────────────────────
+
+bool Leaf::openSocket()
+{
+    _sock = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (_sock < 0) { perror("socket"); return false; }
+
+    int rcvBuf = 1 << 20; // 1MB：突发时不丢包
+    setsockopt(_sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = 0; // 由内核分配，源端口即 Hub 回发目标
+    if (::bind(_sock, (sockaddr*)&local, sizeof(local)) < 0) { perror("bind"); return false; }
+
+    _hubAddr.sin_family = AF_INET;
+    _hubAddr.sin_port = htons(_hubPort);
+    if (::inet_pton(AF_INET, _hubIp.c_str(), &_hubAddr.sin_addr) != 1)
+    {
+        fprintf(stderr, "Hub 地址无效：%s\n", _hubIp.c_str());
+        return false;
+    }
+
+    printf("[net] 本地端口 %u，目标 Hub %s:%u\n", ntohs(local.sin_port), _hubIp.c_str(), _hubPort);
+    return true;
+}
+
+void Leaf::pingLoop()
+{
+    while (_running)
+    {
+        uint8_t pkt[kHeaderSize + kNameFieldMax + kHmacSize];
+        memset(pkt, 0, sizeof(pkt));
+
+        const char* name = leafDisplayName();
+        size_t nameLen = strlen(name);
+
+        uint32_t seq;
+        {
+            std::lock_guard<std::mutex> lk(_pingMutex);
+            seq = (uint32_t)++_pingSeq;
+            uint64_t sendAt = nowNs();
+            _pendingPings.emplace_back(seq, sendAt);
+            if (_pendingPings.size() > 32) _pendingPings.erase(_pendingPings.begin());
+        }
+
+        // 头
+        wr32(pkt, kMagic);
+        wr16(pkt + 4, kVersion);
+        wr16(pkt + 6, kTypePing);
+        wr32(pkt + 8, seq);
+        wr64(pkt + 12, 0);
+        wr32(pkt + 20, 0);
+        wr16(pkt + 24, (uint16_t)nameLen);
+        pkt[26] = kCodecPcmS24Le;
+        pkt[27] = 0;
+        memcpy(pkt + kHeaderSize, name, nameLen);
+
+        // Hub 侧长度检查要求 >= 头 + HMAC 预留，补足 8 字节占位无副作用
+        // （Hub 未启用密钥时忽略尾部；启用时该包会被丢弃，属预期）
+        ssize_t sent = ::sendto(_sock, pkt, kHeaderSize + nameLen + kHmacSize, 0,
+                                (sockaddr*)&_hubAddr, sizeof(_hubAddr));
+        if (sent < 0) perror("sendto(ping)");
+
+        // 前 5 秒 200ms 一次快速收敛，之后 2s 一次保活
+        std::this_thread::sleep_for(std::chrono::milliseconds(_bootstrapped ? 2000 : 200));
+        if (!_bootstrapped && nowNs() - _startedNs > 5'000'000'000ULL) _bootstrapped = true;
+    }
+}
+
+void Leaf::onPong(uint64_t hubNowNs, uint64_t pingSendLocalNs)
+{
+    uint64_t arriveNs = nowNs();
+    int64_t rtt = (int64_t)(arriveNs - pingSendLocalNs);
+    if (rtt < 0 || rtt > 2'000'000'000) return; // 异常样本丢弃
+
+    // 单向延迟按 RTT/2 估计，估算 Hub 发包瞬间对应的本地时刻
+    int64_t localAtHubSend = (int64_t)pingSendLocalNs + rtt / 2;
+    int64_t offset = (int64_t)hubNowNs - localAtHubSend;
+
+    // 最小 RTT 的样本最可信（排队延迟最小），只在明显更优时才更新
+    int64_t best = _bestRttNs.load();
+    if (rtt <= best + 2'000'000) // 2ms 容差，允许缓慢跟随漂移
+    {
+        _offsetNs.store(offset);
+        if (rtt < best) _bestRttNs.store(rtt);
+    }
+}
+
+// ── 延迟校准回包 / 延迟指令 ────────────────────────────────────────
+
+/// Hub 发来 CALIB：立刻原样回 CALIB_RESP。
+/// Hub 只用自己一侧的 t1（发出）和 t4（收到）算 RTT，所以本端不需要算任何东西，
+/// 只需保证「收到就回」，越早回越能代表真实链路延迟。playAt 里塞本地收包时刻 t2，纯作诊断。
+void Leaf::onCalib(uint32_t seq)
+{
+    uint8_t pkt[kHeaderSize + kHmacSize];
+    memset(pkt, 0, sizeof(pkt));
+
+    wr32(pkt, kMagic);
+    wr16(pkt + 4, kVersion);
+    wr16(pkt + 6, kTypeCalibResp);
+    wr32(pkt + 8, seq);            // seq 原样回显，Hub 用它在 pending 表里配对
+    wr64(pkt + 12, nowNs());       // t2：本端收包时刻
+    wr32(pkt + 20, 0);             // ssrc
+    wr16(pkt + 24, 0);             // payloadLen
+    pkt[26] = kCodecPcmS24Le;      // codec
+    pkt[27] = 0;                   // flags
+
+    ::sendto(_sock, pkt, kHeaderSize + kHmacSize, 0, (sockaddr*)&_hubAddr, sizeof(_hubAddr));
+}
+
+/// Hub 下发 "DELAY <ms>"：设置额外播放延迟（叠加在基础水位上）。
+/// 主机上限 3000ms（v1.5.3），这里再 clamp 一次，防止脏报文把水位推到不可用区间。
+void Leaf::onDelayCommand(const uint8_t* text, uint16_t len)
+{
+    char tmp[16] = {0};
+    int copyLen = len < (int)sizeof(tmp) - 1 ? (int)len : (int)sizeof(tmp) - 1;
+    memcpy(tmp, text, (size_t)copyLen);
+
+    const int prev = gExtraDelayMs;
+    int ms = atoi(tmp);
+    int total = setExtraDelayMs(ms);
+
+    // 只有目标水位真的变了才动缓冲：
+    //   · Hub 实时校准每 3 秒可能重发同一个值，重复下发不能打断出声；
+    //   · 调大（差值 > 30ms）：存量不够，重新蓄水，最多静音「差值」那么久，属预期；
+    //   · 调小：立刻把多余积压裁到新目标——否则旧的大水位会一直留着，
+    //     表现就是「明明把滑块拉回去了，延迟还是那么大」。
+    const bool changed = (gExtraDelayMs != prev);
+    if (changed)
+    {
+        const int delta = gExtraDelayMs - prev;
+        if (delta > 30)
+        {
+            _primed.store(false);
+        }
+        else if (delta < 0)
+        {
+            // v1.5.1：先靠变速把多余积压吃掉（最多 0.6% 速率差，60ms 积压约 10 秒追平）；
+            // 只有「拉得特别狠」造成超过硬上限的积压时，trimRing 才裁，且裁完带 2ms 淡入。
+            const size_t target = (size_t)gTargetBufferedFrames;
+            const size_t hard = target + (size_t)(kSampleRate * kHardTrimMarginMs / 1000);
+            if (_ring.availFrames() > hard) trimRing(target, "手动收窄水位");
+        }
+    }
+
