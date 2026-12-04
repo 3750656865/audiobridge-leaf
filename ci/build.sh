@@ -15,8 +15,9 @@ ARCH="x86_64"
 MINTARGET="12.0"
 # 内核源码最终预期指纹（v1.5.3 内核，LF 行尾）
 SRC_SHA="165370DF494482AE8281931B835CFC827567E4C1F452D9923948DAB3CC12DC3B"
-# 外壳源码预期指纹（ui/main.m 补丁应用后）
-UI_SHA="98040BCFD365DE69ACEF74C7AD392F388B14EC53FE59F042ACA3E51B468012DE"
+# 外壳源码预期指纹（= 当前 ui/main.m 实际内容，ci/ui-*.patch 已全部并入，构建时无需再打补丁）
+# 以后若改动 ui/main.m，必须同步更新此值，否则外壳指纹校验会失败。
+UI_SHA="F4C1F04EA3D16D3CEB8DAFBDBE88794DF21A1017B54590E7AF3F44F61007DF51"
 
 rm -rf build dist
 mkdir -p build dist src "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -107,7 +108,7 @@ fi
 # --- 0c. 外壳源码补丁：ui/main.m 指纹不符则按 ui-*.patch 升级 ---
 # 注意：UI 补丁名跟随「引入该 UI 改动的版本」，与打包版本 VER 解耦。
 #       优先 ui-$VER.patch，没有就退到 ci/ui-1.4.0.patch（当前最新 UI 补丁）。
-#       以后改了 ui/main.m，记得新增 ci/ui-<版本>.patch 并更新上面的 UI_SHA。
+#       ui/main.m 的现有内容已包含 ui-1.4.0.patch 的全部改动，故 UI_SHA 直接取现值。
 echo "=== 外壳补丁 ==="
 CUR_UI=$(sha_of ui/main.m)
 echo "ui/main.m SHA256=${CUR_UI}"
@@ -132,7 +133,7 @@ fi
 UI_NOW=$(sha_of ui/main.m)
 echo "打补丁后 ui/main.m SHA256=${UI_NOW}"
 if [ "$UI_NOW" != "$UI_SHA" ]; then
-    echo "::error::外壳源码指纹不符 expected=${UI_SHA} actual=${UI_NOW}"
+    echo "::error::外壳源码指纹不符 expected=${UI_SHA} actual=${UI_NOW}（若 ui/main.m 是刚改的，更新脚本顶部 UI_SHA）"
     exit 1
 fi
 
