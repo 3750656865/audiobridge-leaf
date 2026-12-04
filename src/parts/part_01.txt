@@ -1,0 +1,300 @@
+// ============================================================================
+//  abnd-leaf.cpp —— AudioBridge Node 协议 v1 的 macOS Leaf 实现
+//
+//  职责：
+//    1. 主动向 Windows Hub 发 PING 注册（Hub 直接把数据报源地址记为节点）
+//    2. 用 PONG 里带回的 Hub 时钟估算两端 offset，把 playAtHubNs 换算成本地时刻
+//    3. 收 AUDIO_S2C（PCM S24LE 48k 立体声），转 S16 写入环形缓冲
+//    4. AudioQueue 输出到系统默认设备 —— 蓝牙耳机/音箱由 macOS 自己负责
+//
+//  设计取舍：
+//    - 单文件、零第三方依赖，clang++ 一条命令出静态可执行文件
+//    - 抖动缓冲用环形队列 + 水位控制，不追求绝对时钟精度（局域网 RTT < 1ms）
+//    - 迟到包直接丢（宁缺不爆音），超前包正常入队
+//    - 欠载补静音而不是停 AudioQueue（避免设备反复重启）
+//
+//  构建：
+//    clang++ -std=c++17 -O2 -o abnd-leaf abnd-leaf.cpp \
+//            -framework AudioToolbox -framework CoreFoundation -lpthread
+//
+//  用法：
+//    ./abnd-leaf --auto                     # 打开即等待主机连接，发现后自动播放（推荐）
+//    ./abnd-leaf --discover                 # 只搜索 Hub，打印 IP
+//    ./abnd-leaf --forget                   # 清除记住的 Hub，下次重新发现
+//    ./abnd-leaf 192.168.1.10               # 手动指定 Hub，默认端口 47811
+//    ./abnd-leaf 192.168.1.10 47811
+//    ./abnd-leaf --list                     # 列出可用输出设备
+// ============================================================================
+
+#include <AudioToolbox/AudioToolbox.h>
+#include <CoreAudio/CoreAudio.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach_time.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iterator>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+// ───────────────────────────── 协议常量 ─────────────────────────────
+
+static constexpr uint32_t kMagic = 0x41564E44; // 'AVND'
+static constexpr uint16_t kVersion = 1;
+static constexpr int kHeaderSize = 28;
+static constexpr int kHmacSize = 8;
+
+static constexpr uint16_t kTypePing = 0;
+static constexpr uint16_t kTypePong = 1;
+static constexpr uint16_t kTypeAudioS2C = 2;
+static constexpr uint16_t kTypeCtl = 4;       // 控制包：payload 文本 "BYE" / "DELAY <ms>"
+static constexpr uint16_t kTypeNack = 5;      // Leaf → Hub：按 seq 点名补包（v1.5.2 可靠重传）
+static constexpr uint16_t kTypeCalib = 6;     // Hub → Leaf：延迟探测，seq 为探测序号，playAt 为 Hub 发出时钟 t1
+static constexpr uint16_t kTypeCalibResp = 7; // Leaf → Hub：原样回 seq，playAt 填 Leaf 本地收包时刻 t2
+
+static constexpr uint8_t kCodecPcmS24Le = 0;
+static constexpr uint8_t kFlagSilence  = 0x01;
+static constexpr uint8_t kFlagNackReply = 0x02;   // Hub 原样重发的补包（v1.5.2 可靠重传）
+
+static constexpr int kSampleRate = 48000;
+static constexpr int kChannels = 2;
+static constexpr int kFramesPerPacket = 192;                 // 4 ms
+
+/// 上报给 Hub 的显示名：真实主机名 + (mac)。
+/// 老实现写死 "mac-leaf"，多台 Mac 在 Hub 设备列表里长得一模一样，
+/// 用户看到的就是「条目显示不完全 / 分不清是哪台」。
+static const char* leafDisplayName()
+{
+    static char cached[64] = {0};
+    if (cached[0]) return cached;
+    char host[48] = {0};
+    if (gethostname(host, sizeof(host) - 1) != 0 || !host[0]) snprintf(host, sizeof(host), "mac");
+    snprintf(cached, sizeof(cached), "%s (mac)", host);
+    return cached;
+}
+
+/// PING 报文里给名字预留的最大字节数（含结尾 0 的余量），与下面 pkt 缓冲一致。
+static constexpr size_t kNameFieldMax = 64;
+static constexpr int kSamplesPerPacket = kFramesPerPacket * kChannels;
+static constexpr int kPayloadBytes = kSamplesPerPacket * 3;  // S24LE = 1152
+
+// 抖动缓冲：稳态水位与上限（帧数）
+// 水位 = 起播后 ring 里恒定积压的数据量，是端到端常驻延迟的最大单项。
+// 旧版固定 120 ms，本版默认 60 ms，可用 --buffer <ms> 或环境变量 ABND_BUFFER_MS 覆盖。
+//
+// 两层叠加：
+//   gBaseBufferMs  基础水位 = --buffer / ABND_BUFFER_MS
+//   gExtraDelayMs  额外播放延迟 = Hub 界面滑块下发的 "DELAY <ms>"（或 --delay）
+// 出水（出声）时刻 ≈ 基础水位 + 额外延迟 + AudioQueue 硬件缓冲，
+// 所以手动调延迟真正生效的落点在这里，而不是只平移时间戳。
+static int gBaseBufferMs = 60;
+static int gExtraDelayMs = 0;
+static int gTargetBufferedFrames = kSampleRate * 60 / 1000; // 60 ms
+static int gMaxBufferedFrames = kSampleRate * 400 / 1000;   // 400 ms
+
+// v1.5.3：上限从 900ms 提到 4200ms，配合 Hub 的「两端同步」把 Mac 也整体后移几秒。
+// 目标水位 = 基础水位 + 额外延迟，上限必须小于 ring 容量（见 Leaf 构造函数里的 8s）。
+static inline int clampBufferMs(int ms)
+{
+    if (ms < 20) ms = 20;   // 低于 20 ms：AudioQueue 的 30 ms 物理缓冲都填不满，必然欠载爆音
+    if (ms > 4200) ms = 4200; // 几秒级预缓冲上限（ring 8s 留足余量）
+    return ms;
+}
+
+/// 按「基础水位 + 额外延迟」重算目标水位与积压上限，返回实际生效的总 ms。
+static int recomputeBuffer()
+{
+    int ms = clampBufferMs(gBaseBufferMs + gExtraDelayMs);
+    gTargetBufferedFrames = kSampleRate * ms / 1000;
+    gMaxBufferedFrames = gTargetBufferedFrames * 4;
+    return ms;
+}
+
+/// 设置基础水位（--buffer / ABND_BUFFER_MS），返回实际生效的总水位 ms。
+static int setBufferMs(int ms)
+{
+    gBaseBufferMs = ms;
+    return recomputeBuffer();
+}
+
+/// 设置额外播放延迟（Hub 下发或 --delay），返回实际生效的总水位 ms。
+static int setExtraDelayMs(int ms)
+{
+    if (ms < 0) ms = 0;
+    if (ms > 3500) ms = 3500;   // v1.5.3：随 Hub 滑杆上限 3000ms 一起放宽
+    gExtraDelayMs = ms;
+    return recomputeBuffer();
+}
+// ── v1.5.1 变速同步参数（不丢样本） ────────────────────────────────
+// 老做法：水位超目标 8ms 就成批 read 掉（= 主动丢音频），水位不足就 memset 补零（= 断音）。
+// 两者都会在波形上留下台阶，听感就是「噪音 / 咔哒」。
+// 新做法：把时钟漂移与水位偏差统一换算成「消费速率偏差」，用线性插值重采样吃掉：
+//   step = 1 + ppm/1e6，ppm>0 播得稍快（水位回落），ppm<0 播得稍慢（水位回升）。
+// 除非水位炸到硬上限（真实积压），否则一个样本都不丢。
+static int gMaxCatchupPpm = 6000;   // 变速上限 0.6% ≈ 10 音分，稳态听不出变调
+static constexpr int kHardTrimMarginMs = 200; // 超出「目标水位 + 200ms」才硬裁（防炸，非常态）
+
+// PI 控制器增益：err(ms) → ppm
+//   比例项：偏差大就快步追（12ms → 1800ppm，40ms 直接顶到 6000ppm 上限）
+//   积分项：只负责吃掉两台机器的晶振漂移（±百 ppm 量级），限幅 300ppm 防止积分饱和过冲
+//   err 先过一阶低通（约 200ms）：收包是 4ms 颗粒，原始水位是锯齿，直接喂给比例项会让音高抖
+//   数值已验证（60ms 水位 / 480 帧回调）：40ms 积压约 10s 平滑追平，全程 0 丢样本
+static constexpr double kPropGainPpmPerMs  = 150.0;
+static constexpr double kIntegGainPpmPerMs = 0.3;
+static constexpr double kIntegLimitPpm     = 300.0;
+static constexpr double kErrLpAlpha        = 0.05; // 10ms 回调 × 0.05 ≈ 200ms 时间常数
+static constexpr int    kFadeFramesAfterTrim = 96; // 2ms @48k，硬裁后的淡入长度
+
+// 迟到容忍：本地应播时刻已过这么久就丢弃
+static constexpr int64_t kLateToleranceNs = 25'000'000; // 25 ms
+
+// ── v1.5.2 可靠重传（不丢包） ──────────────────────────────────────
+// UDP 本身不可能保证不丢，能做的是「丢了再要回来」，代价是几十毫秒的等待窗口：
+//   收包按 seq 进重排窗口 → 检测到缺口 → 等 kResendWaitMs 看是不是只是乱序
+//   → 还没到就发 NACK 点名 → Hub 从 1s 缓存里取出原包重发
+//   → 补回来就插进窗口正确位置，仍按原 playAt 落点播出（不改变时间轴）
+// 只有超过 kResendDeadlineMs 还没救回来才判真丢（唯一允许出现 4ms 空洞的路径）。
+// v1.5.3：预缓冲放大后，重排窗口与重传耐心都随水位自适应。
+//   窗口 64 → 256 包（≈1s）：Wi-Fi 偶尔卡 200~300ms 后一次涌进几十个包，64 包会直接丢，
+//   256 包塞得下（约 295KB 内存）。
+//   放弃阈值 60ms → 随目标水位放大到最多 600ms：几秒预缓冲时宁可在窗口里多等，
+//   把丢包尽量全部救回来；小水位时仍是 60ms，绝不允许拖死播放。
+// 窗口 256 包 ≈ 1s，仍远小于 8s 的 ring 容量。
+static constexpr int kResendWaitMs     = 8;    // 先给「乱序自然到达」一个机会
+static constexpr int kResendMaxTries   = 3;    // 小水位下的点名次数
+static constexpr int kResendDeadlineMs = 60;   // 小水位下的放弃阈值
+static constexpr int kJitterWindow     = 256;  // 重排窗口包数（≈1s）
+
+/// 重传放弃阈值（ms）：目标水位越大越有耐心，上限 600ms。
+static inline int resendDeadlineMs()
+{
+    const int targetMs = gTargetBufferedFrames * 1000 / kSampleRate;
+    int d = targetMs - 100;    // 留 100ms 给重传往返
+    if (d < kResendDeadlineMs) d = kResendDeadlineMs;
+    if (d > 600) d = 600;
+    return d;
+}
+
+/// 同一 seq 的点名次数：大水位下允许多问几次（反正有声卡缓冲兜着）。
+static inline int resendMaxTries()
+{
+    const int targetMs = gTargetBufferedFrames * 1000 / kSampleRate;
+    return targetMs >= 1000 ? kResendMaxTries + 3 : kResendMaxTries;
+}
+
+// ───────────────────────────── 小工具 ─────────────────────────────
+
+static inline uint16_t rd16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
+static inline uint32_t rd32(const uint8_t* p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static inline uint64_t rd64(const uint8_t* p)
+{
+    return ((uint64_t)rd32(p) << 32) | rd32(p + 4);
+}
+static inline void wr16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static inline void wr32(uint8_t* p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static inline void wr64(uint8_t* p, uint64_t v) { wr32(p, (uint32_t)(v >> 32)); wr32(p + 4, (uint32_t)v); }
+
+/// 单调时钟（纳秒）。mach_absolute_time 不受 NTP 调整影响，与 Hub 的 QPC 同性质。
+static uint64_t nowNs()
+{
+    static mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t t{};
+        mach_timebase_info(&t);
+        return t;
+    }();
+    return mach_absolute_time() * tb.numer / tb.denom;
+}
+
+static double ms(int64_t ns) { return (double)ns / 1e6; }
+
+// ───────────────────────────── 环形缓冲 ─────────────────────────────
+
+/**
+ * 交错立体声 S16 环形缓冲。
+ * 生产者 = 网络接收线程，消费者 = CoreAudio 回调线程，必须加锁。
+ * 回调线程不能被阻塞太久，所以这里只在拷贝时持锁，临界区极短。
+ */
+class SampleRing
+{
+public:
+    explicit SampleRing(size_t capacitySamples) : _buf(capacitySamples, 0), _cap(capacitySamples) {}
+
+    /// 写入 n 个样本（交错），超出容量时丢弃最旧数据。
+    void write(const int16_t* src, size_t n)
+    {
+        std::lock_guard<std::mutex> lk(_m);
+        if (n >= _cap)
+        {
+            // 一整块就超过容量：只保留尾部
+            src += (n - _cap);
+            n = _cap;
+            _head = _tail = _count = 0;
+        }
+        if (_count + n > _cap)
+        {
+            size_t drop = _count + n - _cap;
+            _tail = (_tail + drop) % _cap;
+            _count -= drop;
+            _overflowDropped += drop;
+        }
+        for (size_t i = 0; i < n; i++)
+        {
+            _buf[_head] = src[i];
+            _head = (_head + 1) % _cap;
+        }
+        _count += n;
+    }
+
+    /// 读取至多 n 个样本，返回实际读出数量（不足部分由调用方补静音）。
+    size_t read(int16_t* dst, size_t n)
+    {
+        std::lock_guard<std::mutex> lk(_m);
+        size_t take = n < _count ? n : _count;
+        for (size_t i = 0; i < take; i++)
+        {
+            dst[i] = _buf[_tail];
+            _tail = (_tail + 1) % _cap;
+        }
+        _count -= take;
+        return take;
+    }
+
+    /// 读取至多 n 个样本但**不移出队列**：变速重采样要靠「下一帧」做线性插值，
+    /// 消费位置则由后续 skip() 精确推进，这样才能保证跨回调相位连续、样本不丢。
+    size_t peek(int16_t* dst, size_t n)
+    {
+        std::lock_guard<std::mutex> lk(_m);
+        size_t take = n < _count ? n : _count;
+        size_t idx = _tail;
+        for (size_t i = 0; i < take; i++)
+        {
+            dst[i] = _buf[idx];
+            idx = (idx + 1) % _cap;
+        }
+        return take;
+    }
+
+    /// 丢弃队首 n 个样本，返回实际丢弃数量（配合 peek 使用；也已用于硬裁防炸）。
