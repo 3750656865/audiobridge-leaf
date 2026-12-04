@@ -9,12 +9,12 @@
 set -e
 
 APP="build/AudioBridgeLeaf.app"
-VER="1.4.2"
+VER="1.5.3"
 SRC="src/abnd-leaf.cpp"
 ARCH="x86_64"
 MINTARGET="12.0"
-# 内核源码最终预期指纹（1.3.0 → 1.4.2 全部补丁应用后）
-SRC_SHA="3DD03AA756472B28307DFBE8DAE479362BC5AC0FC72E096424B1AA79C55021A5"
+# 内核源码最终预期指纹（v1.5.3 内核，LF 行尾）
+SRC_SHA="165370DF494482AE8281931B835CFC827567E4C1F452D9923948DAB3CC12DC3B"
 # 外壳源码预期指纹（ui/main.m 补丁应用后）
 UI_SHA="98040BCFD365DE69ACEF74C7AD392F388B14EC53FE59F042ACA3E51B468012DE"
 
@@ -34,7 +34,19 @@ command -v shasum || echo "shasum 缺失"
 command -v openssl || echo "openssl 缺失"
 ls -l ci || true
 
-# --- 0. 内核源码：优先用 src/ 明文，没有就从 ci/ 压缩包还原 ---
+# --- 0. 内核源码：优先分片合并 src/parts/part_*.txt，其次 src/ 明文，最后 ci/ 压缩包还原 ---
+# 分片是因为早期 GitHub MCP 单次写文件有体积上限，大文件只能切开传。
+# 拼装顺序严格按 part_01 → part_NN，否则源码顺序错乱、指纹必挂。
+if [ ! -f "$SRC" ] && [ -d src/parts ]; then
+    echo "=== 合并内核源码分片 ==="
+    : > "$SRC"
+    for PF in $(ls src/parts/part_*.txt 2>/dev/null | sort); do
+        echo "拼入 ${PF}（$(wc -c < "$PF") 字节）"
+        cat "$PF" >> "$SRC"
+    done
+    echo "合并后字节数：$(wc -c < "$SRC")"
+fi
+
 # 注意：ci/abnd-leaf.cpp.gz.b64 是单行长文本，LibreSSL 的 base64 需 -A（忽略换行），
 #      失败则退到 python3 解码，兼容性兜底跑三次。
 if [ ! -f "$SRC" ]; then
@@ -180,7 +192,7 @@ ls -la dist
 # --- 5. 发布 Release ---
 if [ -n "${GH_TOKEN:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
     echo "=== 发布 Release ==="
-    NOTES="v1.4.2 修复四项：① 长时间播放延迟持续变大——播放回调每 10ms 把缓冲水位闭环钉回目标值，吃掉 48k 晶振 ppm 漂移，不再累积；② 自动校准开关看着没作用——主机侧补偿改成抖动 +3ms 安全余量、最低 3ms、死区 5ms→3ms，首轮即生效，UI 显示『主机音频延迟 Xms + 实时补偿 Yms（抖动 Zms）』；③ Windows 连上后 Mac 不出声、必须断连重连——AudioQueueStop 后 buffer 被归还导致队列空，新增 refillQueue() 在重连时重新入队并 Start；④ Mac 端设备名显示不全——上报主机名替代写死的 mac-leaf，Win 端设备列表加省略号与悬浮提示。双击 dmg，把 AudioBridge Leaf 拖进 Applications。首次打开请按住 Control 点图标→『打开』（未签名应用，属正常拦截）。详细步骤见 dmg 内的『使用说明.txt』。"
+    NOTES="v1.5.3 内核升级（不丢包 + 消除噪音）：① 接收侧改为「重排窗口 + NACK 点名补包」，补回来的包按 seq 落位而不是贴在队尾，彻底消除补包导致的前后错位；② 缺口超时（重传也救不回来）才跳过，这是链路上唯一还剩 4ms 空洞的地方；③ 消费侧用 ppm 级变速重采样消化 48k 晶振漂移，取代老实现「超容差就成批丢样本」的做法（那正是一段段戳戳噪音的根源）；④ 硬裁仅保留真积压保护（目标 + 200ms）并加 2ms 淡入，断联/重连时清空重排窗口与 ring，避免旧 seq 让新链路被判重复包而全丢。双击 dmg，把 AudioBridge Leaf 拖进 Applications。首次打开请按住 Control 点图标→『打开』（未签名应用，属正常拦截）。详细步骤见 dmg 内的『使用说明.txt』。"
     gh release delete "v$VER" --repo "$GITHUB_REPOSITORY" -y 2>/dev/null || true
     gh release create "v$VER" "$DMG" "dist/sha256.txt" \
         --repo "$GITHUB_REPOSITORY" \
