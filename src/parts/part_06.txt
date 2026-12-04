@@ -1,0 +1,271 @@
+                ::close(s);
+                return hit;
+            }
+        }
+    }
+
+    // 2) 广播
+    size_t usableCnt = 0;
+    for (size_t i = 0; i < ifs.size(); ++i) if (ifs[i].usable) ++usableCnt;
+
+    for (int round = 0; round < 3; ++round)
+    {
+        fprintf(stderr, "[发现] 2/3 广播探测 第 %d 轮（全网 + %zu 个网卡广播）...\n", round + 1, usableCnt);
+        sendPing(htonl(INADDR_BROADCAST));
+        for (size_t i = 0; i < ifs.size(); ++i)
+            if (ifs[i].usable)
+                sendPing(htonl(ifs[i].addr | ~ifs[i].mask));
+
+        std::string hit = collect(700);
+        if (!hit.empty())
+        {
+            fprintf(stderr, "[发现] 命中（广播）\n");
+            saveCachedHub(hit);
+            ::close(s);
+            return hit;
+        }
+    }
+
+    // 3) 网段扫描（广播被路由器丢弃时的兜底）
+    //    只扫真实网卡；边发边收 —— 每 32 个包压 60ms 收一次，命中就立刻返回，
+    //    不用等 254 个包发完再傻等 1.4 秒。
+    bool scannedAny = false;
+    for (size_t i = 0; i < ifs.size(); ++i)
+    {
+        if (!ifs[i].usable) continue;
+        scannedAny = true;
+
+        const uint32_t base = ifs[i].addr & 0xFFFFFF00u;   // 本机所在 /24
+        fprintf(stderr, "[发现] 3/3 扫描网段 %u.%u.%u.1-254（%s）...\n",
+                (base >> 24) & 0xFFu, (base >> 16) & 0xFFu, (base >> 8) & 0xFFu, ifs[i].name.c_str());
+
+        const auto scanDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1400);
+        std::string hit;
+
+        for (uint32_t h = 1; h <= 254; ++h)
+        {
+            const uint32_t target = base | h;
+            if (target == ifs[i].addr) continue;           // 自己不用探
+            sendPing(htonl(target));
+
+            if (h % 32 == 0)
+            {
+                hit = collect(60);
+                if (!hit.empty()) break;
+            }
+        }
+
+        if (hit.empty())
+        {
+            const int leftMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   scanDeadline - std::chrono::steady_clock::now()).count();
+            if (leftMs > 0) hit = collect(leftMs);
+        }
+
+        if (!hit.empty())
+        {
+            fprintf(stderr, "[发现] 命中（网段扫描）\n");
+            saveCachedHub(hit);
+            ::close(s);
+            return hit;
+        }
+    }
+
+    if (!scannedAny)
+        fprintf(stderr, "[发现] 没有可用于扫描的真实网卡（只有虚拟口/链路本地地址）\n");
+
+    ::close(s);
+    return "";
+}
+
+// ───────────────────────────── 入口 ─────────────────────────────
+
+/// 从命令行剥离 --buffer / --delay（就地压缩 argv，不影响后续参数判定），
+/// 未给则读环境变量 ABND_BUFFER_MS / ABND_DELAY_MS。生效值打印到 stdout，便于在 UI 日志里核对。
+///
+/// --buffer 是基础水位（抗抖动用），--delay 是额外播放延迟（对齐两端出声时刻用），
+/// 两者叠加成最终目标水位。Hub 界面上的滑块会通过 "DELAY <ms>" 覆盖这里的 --delay。
+static void consumeBufferOption(int& argc, char** argv)
+{
+    int ms = 0;
+    int delayMs = -1;
+    int w = 1;
+    for (int i = 1; i < argc; ++i)
+    {
+        if (strcmp(argv[i], "--buffer") == 0 && i + 1 < argc)
+        {
+            const int v = atoi(argv[i + 1]);
+            if (v > 0) ms = v;
+            ++i;
+            continue;
+        }
+        if (strncmp(argv[i], "--buffer=", 9) == 0)
+        {
+            const int v = atoi(argv[i] + 9);
+            if (v > 0) ms = v;
+            continue;
+        }
+        if (strcmp(argv[i], "--delay") == 0 && i + 1 < argc)
+        {
+            const int v = atoi(argv[i + 1]);
+            if (v >= 0) delayMs = v;
+            ++i;
+            continue;
+        }
+        if (strncmp(argv[i], "--delay=", 8) == 0)
+        {
+            const int v = atoi(argv[i] + 8);
+            if (v >= 0) delayMs = v;
+            continue;
+        }
+        argv[w++] = argv[i];
+    }
+    argc = w;
+
+    if (ms <= 0)
+    {
+        const char* env = getenv("ABND_BUFFER_MS");
+        if (env != nullptr && env[0] != '\0')
+        {
+            const int v = atoi(env);
+            if (v > 0) ms = v;
+        }
+    }
+    if (delayMs < 0)
+    {
+        const char* env = getenv("ABND_DELAY_MS");
+        if (env != nullptr && env[0] != '\0')
+        {
+            const int v = atoi(env);
+            if (v >= 0) delayMs = v;
+        }
+    }
+
+    if (ms > 0) setBufferMs(ms);
+    if (delayMs >= 0) setExtraDelayMs(delayMs);
+
+    printf("[buffer] 目标水位 %d ms（基础 %d + 额外播放延迟 %d），起播后常驻积压，端到端延迟主要来源\n",
+           gTargetBufferedFrames * 1000 / kSampleRate, gBaseBufferMs, gExtraDelayMs);
+}
+
+// 自动发现失败时打印一次排查清单（只在「等待连接」的第一轮打印，避免刷屏）
+static void printDiscoveryFailHint(uint16_t port, const char* argv0)
+{
+    fprintf(stderr,
+            "暂未发现 Hub，继续等待。请顺手核对：\n"
+            "  1) Windows 上 AudioBridgeHub.exe 已打开并在设备页勾选本机（未开始分发不监听 UDP %u）\n"
+            "  2) 两台设备连的是同一个 WiFi / 局域网（避免一个 2.4G 一个 5G 的隔离网络）\n"
+            "  3) Windows 防火墙已放行 UDP %u（当前网络配置文件）\n"
+            "  4) 路由器未开启 AP 隔离 / 访客网络隔离\n"
+            "本机网卡（确认与 Windows 同网段）：\n",
+            port, port);
+    std::vector<NetIf> ifs = enumIpv4Interfaces();
+    if (ifs.empty()) fprintf(stderr, "  （未取到任何 IPv4 网卡）\n");
+    for (size_t i = 0; i < ifs.size(); ++i)
+        fprintf(stderr, "  %-15s /%u.%u.%u.%u  %s%s\n", ifs[i].ip.c_str(),
+                (ifs[i].mask >> 24) & 0xFFu, (ifs[i].mask >> 16) & 0xFFu,
+                (ifs[i].mask >> 8) & 0xFFu, ifs[i].mask & 0xFFu,
+                ifs[i].name.c_str(), ifs[i].usable ? "" : "  ← 虚拟口/链路本地，已跳过");
+    fprintf(stderr, "仍不通可手动指定：%s <Windows局域网IP>\n", argv0);
+}
+
+int main(int argc, char** argv)
+{
+    setvbuf(stdout, nullptr, _IONBF, 0);
+
+    consumeBufferOption(argc, argv);
+
+    if (argc >= 2 && strcmp(argv[1], "--list") == 0)
+    {
+        listDevices();
+        return 0;
+    }
+
+    if (argc >= 2 && strcmp(argv[1], "--forget") == 0)
+    {
+        forgetCachedHub();
+        printf("已清除记住的 Hub 地址（下次连接重新自动发现）\n");
+        return 0;
+    }
+
+    if (argc < 2)
+    {
+        fprintf(stderr,
+                "AudioBridge Leaf (macOS)\n"
+                "用法: %s --auto             打开即等待连接，发现主机后自动播放（推荐）\n"
+                "      %s --discover         只搜索 Hub，打印 IP\n"
+                "      %s --forget           清除记住的 Hub 地址\n"
+                "      %s <HubIP> [端口]     手动指定，端口默认 47811\n"
+                "      %s --list             列出输出设备\n"
+                "      %s --auto --buffer 40 指定基础抖动缓冲 ms（默认 60；越小延迟越低、越易欠载）\n"
+                "      %s --auto --delay 120 指定额外播放延迟 ms（默认 0；用于对齐两端出声时刻）\n",
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+        return 1;
+    }
+
+    std::string hubIp;
+    uint16_t port = 47811;
+
+    const bool isAuto = strcmp(argv[1], "--auto") == 0;
+    const bool isDisc = strcmp(argv[1], "--discover") == 0;
+
+    if (isAuto || isDisc)
+    {
+        if (argc >= 3) port = (uint16_t)atoi(argv[2]);
+
+        if (isDisc)
+        {
+            fprintf(stderr, "正在自动发现 Hub（UDP %u）...\n", port);
+            hubIp = discoverHub(port);
+            if (hubIp.empty())
+            {
+                printDiscoveryFailHint(port, argv[0]);
+                return 2;
+            }
+            printf("%s\n", hubIp.c_str());
+            return 0;
+        }
+
+        // ── --auto：打开软件后进入「等待连接」待命态 ──
+        // 语义：不主动播放、不索取音频，只是安静地周期性广播 PING 找主机；
+        // 主机（Windows Hub）还没开也绝不退出，等它上线后自动接上并开始播放。
+        // 每轮探测 700ms×4 + 扫描 ≈ 4.3s，轮间再歇 3s，避免占满 WiFi 空口。
+        constexpr int kRetryIdleMs = 3000;
+        constexpr int kRetryIdleRounds = 5;
+
+        printf("[link] WAIT 等待主机连接…\n");
+        fprintf(stderr, "等待主机（Windows 端 AudioBridgeHub）上线：UDP %u，每轮探测失败后歇 %d 秒重试，Ctrl+C 退出。\n",
+                port, kRetryIdleMs / 1000);
+
+        int round = 0;
+        while (hubIp.empty())
+        {
+            hubIp = discoverHub(port);
+            if (!hubIp.empty()) break;
+
+            ++round;
+            if (round == 1) printDiscoveryFailHint(port, argv[0]);
+            if (round % kRetryIdleRounds == 0)
+            {
+                printf("[link] WAIT 等待主机连接…（已探测 %d 轮）\n", round);
+                fprintf(stderr, "…仍在等待主机连接（已探测 %d 轮，约 %d 秒）\n",
+                        round, round * (kRetryIdleMs / 1000 + 4));
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(kRetryIdleMs));
+        }
+
+        printf("[link] FOUND 已发现主机 %s，正在连接…\n", hubIp.c_str());
+    }
+    else
+    {
+        hubIp = argv[1];
+        if (argc >= 3) port = (uint16_t)atoi(argv[2]);
+    }
+
+    printf("AudioBridge Leaf —— Hub %s:%u\n", hubIp.c_str(), port);
+    printf("提示：声音走系统默认输出设备，蓝牙耳机请先在系统设置里连好。\n");
+
+    Leaf leaf(hubIp, port);
+    return leaf.start() ? 0 : 1;
+}
