@@ -188,6 +188,9 @@ DMG="dist/AudioBridgeLeaf-$VER-macos-x86_64.dmg"
 hdiutil create -volname "AudioBridge Leaf" \
     -srcfolder dist/stage -ov -format UDZO "$DMG"
 shasum -a 256 "$DMG" | tee dist/sha256.txt
+# dist/stage 里有指向 /Applications 的绝对符号链接，upload-artifact 递归打包会踩到它；
+# dmg 已生成，stage 不必留在 dist 中，清掉只留成品（dmg + sha256.txt）。
+rm -rf dist/stage
 ls -la dist
 
 # --- 5. 发布 Release ---
