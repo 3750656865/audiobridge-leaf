@@ -9,12 +9,12 @@
 set -e
 
 APP="build/AudioBridgeLeaf.app"
-VER="1.5.3"
+VER="1.6.2"
 SRC="src/abnd-leaf.cpp"
 ARCH="x86_64"
 MINTARGET="12.0"
-# 内核源码最终预期指纹（v1.5.3 内核，LF 行尾）
-SRC_SHA="165370DF494482AE8281931B835CFC827567E4C1F452D9923948DAB3CC12DC3B"
+# 内核源码最终预期指纹（v1.6.2 内核，LF 行尾）
+SRC_SHA="188E6A2AE7EE06C21F4CEC43D92C42D6B816B525C4A6B47369195ACC806E7A1F"
 # 外壳源码预期指纹（= 当前 ui/main.m 实际内容，ci/ui-*.patch 已全部并入，构建时无需再打补丁）
 # 以后若改动 ui/main.m，必须同步更新此值，否则外壳指纹校验会失败。
 UI_SHA="F4C1F04EA3D16D3CEB8DAFBDBE88794DF21A1017B54590E7AF3F44F61007DF51"
@@ -196,7 +196,7 @@ ls -la dist
 # --- 5. 发布 Release ---
 if [ -n "${GH_TOKEN:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
     echo "=== 发布 Release ==="
-    NOTES="v1.5.3 内核升级（不丢包 + 消除噪音）：① 接收侧改为「重排窗口 + NACK 点名补包」，补回来的包按 seq 落位而不是贴在队尾，彻底消除补包导致的前后错位；② 缺口超时（重传也救不回来）才跳过，这是链路上唯一还剩 4ms 空洞的地方；③ 消费侧用 ppm 级变速重采样消化 48k 晶振漂移，取代老实现「超容差就成批丢样本」的做法（那正是一段段戳戳噪音的根源）；④ 硬裁仅保留真积压保护（目标 + 200ms）并加 2ms 淡入，断联/重连时清空重排窗口与 ring，避免旧 seq 让新链路被判重复包而全丢。双击 dmg，把 AudioBridge Leaf 拖进 Applications。首次打开请按住 Control 点图标→『打开』（未签名应用，属正常拦截）。详细步骤见 dmg 内的『使用说明.txt』。"
+    NOTES="v1.6.2 延迟上限提升：Mac Leaf 额外播放延迟上限 3500ms → 10000ms，目标水位上限 4200ms → 12000ms，环形缓冲 8s → 18s，与 Windows 端逐设备延迟滑杆（0~10000ms）对齐。需要 v1.6.2 及以上 Hub 才能把 10s 级延迟下发到本包；旧 Hub 仍按 3000ms 下发。提示：实测延迟拉大后，切歌/调音量同样会后延这么久，属预期。双击 dmg，把 AudioBridge Leaf 拖进 Applications。首次打开请按住 Control 点图标→『打开』（未签名应用，属正常拦截）。详细步骤见 dmg 内的『使用说明.txt』。"
     gh release delete "v$VER" --repo "$GITHUB_REPOSITORY" -y 2>/dev/null || true
     gh release create "v$VER" "$DMG" "dist/sha256.txt" \
         --repo "$GITHUB_REPOSITORY" \
