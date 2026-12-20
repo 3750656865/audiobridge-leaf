@@ -1,0 +1,47 @@
+diff --git a/src/abnd-leaf.cpp b/src/abnd-leaf.cpp
+index 94adb87..3531824 100644
+--- a/src/abnd-leaf.cpp
++++ b/src/abnd-leaf.cpp
+@@ -109,12 +109,12 @@ static int gExtraDelayMs = 0;
+ static int gTargetBufferedFrames = kSampleRate * 60 / 1000; // 60 ms
+ static int gMaxBufferedFrames = kSampleRate * 400 / 1000;   // 400 ms
+ 
+-// v1.5.3：上限从 900ms 提到 4200ms，配合 Hub 的「两端同步」把 Mac 也整体后移几秒。
+-// 目标水位 = 基础水位 + 额外延迟，上限必须小于 ring 容量（见 Leaf 构造函数里的 8s）。
++// v1.6.2：上限 4200ms → 12000ms，配合 Hub 逐设备延迟上限提到 10000ms。
++// 目标水位 = 基础水位(默认 60ms) + 额外延迟(≤10000ms) = 10060ms，上限必须小于 ring 容量（见构造函数里的 18s）。
+ static inline int clampBufferMs(int ms)
+ {
+     if (ms < 20) ms = 20;   // 低于 20 ms：AudioQueue 的 30 ms 物理缓冲都填不满，必然欠载爆音
+-    if (ms > 4200) ms = 4200; // 几秒级预缓冲上限（ring 8s 留足余量）
++    if (ms > 12000) ms = 12000; // 10s 级预缓冲上限（ring 18s 留 8s 余量）
+     return ms;
+ }
+ 
+@@ -138,7 +138,7 @@ static int setBufferMs(int ms)
+ static int setExtraDelayMs(int ms)
+ {
+     if (ms < 0) ms = 0;
+-    if (ms > 3500) ms = 3500;   // v1.5.3：随 Hub 滑杆上限 3000ms 一起放宽
++    if (ms > 10000) ms = 10000;   // v1.6.2：原 3500，与 Hub 滑杆上限 10000ms 对齐
+     gExtraDelayMs = ms;
+     return recomputeBuffer();
+ }
+@@ -337,7 +337,7 @@ class Leaf
+ public:
+     Leaf(std::string hubIp, uint16_t port)
+         : _hubIp(std::move(hubIp)), _hubPort(port),
+-          _ring(kSampleRate * kChannels * 8) // v1.5.3：2s → 8s 容量，装得下「预缓冲几秒」的目标水位
++          _ring(kSampleRate * kChannels * 18) // v1.6.2：8s → 18s 容量（目标水位可达 10.06s，留 8s 抖动余量，内存约 3.4MB）
+     {
+     }
+ 
+@@ -564,7 +564,7 @@ void Leaf::onCalib(uint32_t seq)
+ }
+ 
+ /// Hub 下发 "DELAY <ms>"：设置额外播放延迟（叠加在基础水位上）。
+-/// 主机上限 3000ms（v1.5.3），这里再 clamp 一次，防止脏报文把水位推到不可用区间。
++/// 主机上限 10000ms（v1.6.2），这里再 clamp 一次，防止脏报文把水位推到不可用区间。
+ void Leaf::onDelayCommand(const uint8_t* text, uint16_t len)
+ {
+     char tmp[16] = {0};
